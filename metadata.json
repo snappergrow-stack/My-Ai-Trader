@@ -1,0 +1,6 @@
+{
+  "name": "My AI TRADER — NSE Option Chain Calculator",
+  "description": "Live 3-second NSE NIFTY 50 option chain analyzer with 9-scenario Chart of Accuracy 1.0 rules, EOS/EOR trade levels, and live Google Sheets logging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

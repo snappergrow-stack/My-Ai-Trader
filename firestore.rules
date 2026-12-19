@@ -1,0 +1,239 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSymbol(sym) {
+      return sym is string && sym.size() >= 5 && sym.size() <= 12 && sym in ['NIFTY', 'BANKNIFTY', 'FINNIFTY'];
+    }
+
+    function isValidShiftState(st) {
+      return st is string && st.size() >= 3 && st.size() <= 6 && st in ['Strong', 'WTT', 'WTB'];
+    }
+
+    // --- Validation Blueprints ---
+
+    function isValidUserPreference(data) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'defaultSymbol', 'autoSaveIntervalSec', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'defaultSymbol', 'autoSaveIntervalSec', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && isValidSymbol(data.defaultSymbol)
+        && data.autoSaveIntervalSec is number
+        && data.autoSaveIntervalSec >= 0 && data.autoSaveIntervalSec <= 900
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStrikeEntry(item) {
+      return item is map
+        && item.keys().hasAll(['strike', 'ceOi', 'ceChgOi', 'ceVol', 'ceLtp', 'ceIv', 'peOi', 'peChgOi', 'peVol', 'peLtp', 'peIv'])
+        && item.keys().hasOnly(['strike', 'ceOi', 'ceChgOi', 'ceVol', 'ceLtp', 'ceIv', 'peOi', 'peChgOi', 'peVol', 'peLtp', 'peIv'])
+        && item.strike is number && item.strike > 0
+        && item.ceOi is number && item.ceOi >= 0
+        && item.ceChgOi is number
+        && item.ceVol is number && item.ceVol >= 0
+        && item.ceLtp is number && item.ceLtp >= 0
+        && item.ceIv is number && item.ceIv >= 0
+        && item.peOi is number && item.peOi >= 0
+        && item.peChgOi is number
+        && item.peVol is number && item.peVol >= 0
+        && item.peLtp is number && item.peLtp >= 0
+        && item.peIv is number && item.peIv >= 0;
+    }
+
+    function isValidOptionSnapshot(data) {
+      return data.keys().hasAll([
+          'ownerId', 'symbol', 'expiryDate', 'spotPrice', 'source',
+          'scenarioNumber', 'supportStrike', 'supportState', 'supportStrengthPct',
+          'resistanceStrike', 'resistanceState', 'resistanceStrengthPct',
+          'eosPrice', 'eorPrice', 'recommendedSide', 'recommendedAction',
+          'pcr', 'strikes', 'capturedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'symbol', 'expiryDate', 'spotPrice', 'source',
+          'scenarioNumber', 'supportStrike', 'supportState', 'supportStrengthPct',
+          'supportTargetStrike', 'resistanceStrike', 'resistanceState',
+          'resistanceStrengthPct', 'resistanceTargetStrike',
+          'eosPrice', 'eorPrice', 'recommendedSide', 'recommendedAction',
+          'pcr', 'strikes', 'capturedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && isValidSymbol(data.symbol)
+        && data.expiryDate is string && data.expiryDate.size() >= 1 && data.expiryDate.size() <= 32
+        && data.spotPrice is number && data.spotPrice > 0 && data.spotPrice < 500000
+        && data.source is string && data.source.size() >= 1 && data.source.size() <= 20
+        && data.source in ['nse_live', 'yahoo_derived', 'imported_nse']
+        && data.scenarioNumber is int && data.scenarioNumber >= 1 && data.scenarioNumber <= 9
+        && data.supportStrike is number && data.supportStrike > 0
+        && isValidShiftState(data.supportState)
+        && data.supportStrengthPct is number && data.supportStrengthPct >= 0 && data.supportStrengthPct <= 100
+        && (!('supportTargetStrike' in data) || (data.supportTargetStrike is number && data.supportTargetStrike >= 0 && data.supportTargetStrike < 500000))
+        && data.resistanceStrike is number && data.resistanceStrike > 0
+        && isValidShiftState(data.resistanceState)
+        && data.resistanceStrengthPct is number && data.resistanceStrengthPct >= 0 && data.resistanceStrengthPct <= 100
+        && (!('resistanceTargetStrike' in data) || (data.resistanceTargetStrike is number && data.resistanceTargetStrike >= 0 && data.resistanceTargetStrike < 500000))
+        && data.eosPrice is number && data.eosPrice > 0
+        && data.eorPrice is number && data.eorPrice > 0
+        && data.recommendedSide is string && data.recommendedSide.size() >= 2 && data.recommendedSide.size() <= 4
+        && data.recommendedSide in ['CE', 'PE', 'BOTH', 'NONE']
+        && data.recommendedAction is string && data.recommendedAction.size() >= 1 && data.recommendedAction.size() <= 140
+        && data.pcr is number && data.pcr >= 0 && data.pcr <= 100
+        && data.strikes is list && data.strikes.size() >= 1 && data.strikes.size() <= 25
+        && isValidStrikeEntry(data.strikes[0])
+        && data.capturedAt is timestamp;
+    }
+
+    function isValidTradePlan(data) {
+      return data.keys().hasAll([
+          'ownerId', 'symbol', 'scenarioNumber', 'side', 'strikePrice',
+          'entryZoneLabel', 'entrySpot', 'optionLtp', 'targetSpot', 'stopLossSpot',
+          'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'symbol', 'scenarioNumber', 'side', 'strikePrice',
+          'entryZoneLabel', 'entrySpot', 'optionLtp', 'targetSpot', 'stopLossSpot',
+          'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && isValidSymbol(data.symbol)
+        && data.scenarioNumber is int && data.scenarioNumber >= 1 && data.scenarioNumber <= 9
+        && data.side is string && data.side.size() == 2 && data.side in ['CE', 'PE']
+        && data.strikePrice is number && data.strikePrice > 0
+        && data.entryZoneLabel is string && data.entryZoneLabel.size() >= 1 && data.entryZoneLabel.size() <= 40
+        && data.entrySpot is number && data.entrySpot > 0
+        && data.optionLtp is number && data.optionLtp >= 0
+        && data.targetSpot is number && data.targetSpot > 0
+        && data.stopLossSpot is number && data.stopLossSpot > 0
+        && data.status is string && data.status.size() >= 5 && data.status.size() <= 12
+        && data.status in ['planned', 'active', 'target_hit', 'sl_hit', 'closed']
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Preferences
+    match /users/{userId} {
+      allow get: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId;
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserPreference(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserPreference(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultSymbol', 'autoSaveIntervalSec', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // 2. Historical Option Chain Snapshots (append-only historical archive per owner)
+    match /optionSnapshots/{snapshotId} {
+      allow get: if isVerifiedUser()
+        && isValidId(snapshotId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(snapshotId)
+        && isValidOptionSnapshot(incoming())
+        && incoming().capturedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(snapshotId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. Trade Plans (COA 1.0 trade journal with terminal state locking)
+    match /tradePlans/{tradeId} {
+      allow get: if isVerifiedUser()
+        && isValidId(tradeId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(tradeId)
+        && isValidTradePlan(incoming())
+        && incoming().status in ['planned', 'active']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(tradeId)
+        && isValidTradePlan(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && !(existing().status in ['target_hit', 'sl_hit', 'closed'])
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(tradeId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

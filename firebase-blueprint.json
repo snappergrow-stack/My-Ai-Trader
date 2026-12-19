@@ -1,0 +1,266 @@
+{
+  "entities": {
+    "UserPreference": {
+      "title": "UserPreference",
+      "description": "Authenticated trader preferences for default index and snapshot recording cadence.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Display name shown in the dashboard header."
+        },
+        "defaultSymbol": {
+          "type": "string",
+          "enum": ["NIFTY", "BANKNIFTY", "FINNIFTY"],
+          "description": "Default NSE index to load."
+        },
+        "autoSaveIntervalSec": {
+          "type": "number",
+          "description": "Interval in seconds for automatic historical snapshot saving (0 disables auto-save)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["ownerId", "displayName", "defaultSymbol", "autoSaveIntervalSec", "createdAt", "updatedAt"]
+    },
+    "OptionSnapshot": {
+      "title": "OptionSnapshot",
+      "description": "A point-in-time historical snapshot of NSE option chain data and computed LTP Calculator COA 1.0 state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "symbol": {
+          "type": "string",
+          "enum": ["NIFTY", "BANKNIFTY", "FINNIFTY"],
+          "description": "NSE index symbol."
+        },
+        "expiryDate": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Option expiry date label."
+        },
+        "spotPrice": {
+          "type": "number",
+          "description": "Underlying index spot price."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["nse_live", "yahoo_derived", "imported_nse"],
+          "description": "Origin of the snapshot data."
+        },
+        "scenarioNumber": {
+          "type": "number",
+          "description": "Chart of Accuracy 1.0 scenario number (1 through 9)."
+        },
+        "supportStrike": {
+          "type": "number",
+          "description": "Detected Put-side Support strike price."
+        },
+        "supportState": {
+          "type": "string",
+          "enum": ["Strong", "WTT", "WTB"],
+          "description": "Support state: Strong, Weak Towards Top (lower strike), or Weak Towards Bottom (higher strike)."
+        },
+        "supportStrengthPct": {
+          "type": "number",
+          "description": "Percentage strength of secondary competing Put strike (0-100)."
+        },
+        "supportTargetStrike": {
+          "type": "number",
+          "description": "Competing Put strike that Support is shifting toward when WTT or WTB (0 when Strong)."
+        },
+        "resistanceStrike": {
+          "type": "number",
+          "description": "Detected Call-side Resistance strike price."
+        },
+        "resistanceState": {
+          "type": "string",
+          "enum": ["Strong", "WTT", "WTB"],
+          "description": "Resistance state: Strong, Weak Towards Top (lower strike), or Weak Towards Bottom (higher strike)."
+        },
+        "resistanceStrengthPct": {
+          "type": "number",
+          "description": "Percentage strength of secondary competing Call strike (0-100)."
+        },
+        "resistanceTargetStrike": {
+          "type": "number",
+          "description": "Competing Call strike that Resistance is shifting toward when WTT or WTB (0 when Strong)."
+        },
+        "eosPrice": {
+          "type": "number",
+          "description": "Calculated Extension of Support reversal level."
+        },
+        "eorPrice": {
+          "type": "number",
+          "description": "Calculated Extension of Resistance reversal level."
+        },
+        "recommendedSide": {
+          "type": "string",
+          "enum": ["CE", "PE", "BOTH", "NONE"],
+          "description": "Allowed option buying direction per COA 1.0 rules."
+        },
+        "recommendedAction": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Plain-language trade rule summary."
+        },
+        "pcr": {
+          "type": "number",
+          "description": "Put-Call OI ratio across the active chain window."
+        },
+        "strikes": {
+          "type": "array",
+          "description": "Bounded list (1 to 25 items) of option chain strike rows around ATM."
+        },
+        "capturedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when snapshot was persisted."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "expiryDate",
+        "spotPrice",
+        "source",
+        "scenarioNumber",
+        "supportStrike",
+        "supportState",
+        "supportStrengthPct",
+        "resistanceStrike",
+        "resistanceState",
+        "resistanceStrengthPct",
+        "eosPrice",
+        "eorPrice",
+        "recommendedSide",
+        "recommendedAction",
+        "pcr",
+        "strikes",
+        "capturedAt"
+      ]
+    },
+    "TradePlan": {
+      "title": "TradePlan",
+      "description": "A saved trade plan logged from the LTP Calculator COA 1.0 signal.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "symbol": {
+          "type": "string",
+          "enum": ["NIFTY", "BANKNIFTY", "FINNIFTY"],
+          "description": "NSE index symbol."
+        },
+        "scenarioNumber": {
+          "type": "number",
+          "description": "COA 1.0 scenario (1-9) at entry."
+        },
+        "side": {
+          "type": "string",
+          "enum": ["CE", "PE"],
+          "description": "Option type to buy (CE or PE)."
+        },
+        "strikePrice": {
+          "type": "number",
+          "description": "Recommended option strike price."
+        },
+        "entryZoneLabel": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Entry trigger label (e.g., EOS, EOR, EOD)."
+        },
+        "entrySpot": {
+          "type": "number",
+          "description": "Target spot level for entry."
+        },
+        "optionLtp": {
+          "type": "number",
+          "description": "Option LTP at the time the plan was logged."
+        },
+        "targetSpot": {
+          "type": "number",
+          "description": "Projected target spot level."
+        },
+        "stopLossSpot": {
+          "type": "number",
+          "description": "Invalidation stop-loss spot level."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["planned", "active", "target_hit", "sl_hit", "closed"],
+          "description": "Lifecycle status of the trade plan."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional trader note."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "scenarioNumber",
+        "side",
+        "strikePrice",
+        "entryZoneLabel",
+        "entrySpot",
+        "optionLtp",
+        "targetSpot",
+        "stopLossSpot",
+        "status",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPreference" },
+      "description": "Per-user preferences scoped strictly to the authenticated user."
+    },
+    "/optionSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/OptionSnapshot" },
+      "description": "Historical NSE option chain snapshots saved by each trader for Chart of Accuracy 1.0 replay."
+    },
+    "/tradePlans/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradePlan" },
+      "description": "Saved trade setups derived from COA 1.0 rules with terminal state locking."
+    }
+  }
+}
