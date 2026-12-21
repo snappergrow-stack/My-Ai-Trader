@@ -8,6 +8,8 @@ import {
   ClipboardList,
   Crosshair,
   Database,
+  GitCompareArrows,
+  Newspaper,
   Server,
   ShieldCheck,
   Table2,
@@ -25,9 +27,11 @@ export type SidebarNavTab =
   | 'live'
   | 'option-chain'
   | 'eor-eos'
+  | 'coa-result'
   | 'final'
   | 'paper'
   | 'ai-brain'
+  | 'news'
   | 'rules'
   | 'history'
   | 'journal'
@@ -46,7 +50,12 @@ interface AppSidebarProps {
   pendingLimitCount: number;
   recoveredOrdersCount: number;
   aiReviewing: boolean;
+  coaResultStatus?: 'FULL_ALIGN' | 'PARTIAL_ALIGN' | 'CONFLICT' | 'UNDEFINED_WAIT';
+  officialScenarioNumber?: number;
+  newsBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'VOLATILE_RISK';
   bridgeConnected?: boolean;
+  themeMode?: 'night' | 'day';
+  onToggleTheme?: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -62,8 +71,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   tradePlansCount,
   paperOpenCount,
   pendingLimitCount,
-  recoveredOrdersCount,
-  aiReviewing,
+  coaResultStatus,
+  officialScenarioNumber,
+  newsBias,
   bridgeConnected = false,
   mobileOpen,
   onCloseMobile,
@@ -78,7 +88,12 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       id: 'live',
       label: 'Live Desk',
       icon: <Activity className="w-4 h-4" />,
-      meta: analysis ? `S${analysis.scenario.number}` : undefined,
+      meta:
+        officialScenarioNumber !== undefined
+          ? `S${officialScenarioNumber}`
+          : analysis
+            ? `S${analysis.scenario.number}`
+            : undefined,
     },
     {
       id: 'option-chain',
@@ -96,10 +111,23 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
           : 'ESR',
     },
     {
+      id: 'coa-result',
+      label: 'COA Result',
+      icon: <GitCompareArrows className="w-4 h-4" />,
+      meta:
+        coaResultStatus === 'FULL_ALIGN'
+          ? 'ALIGN'
+          : coaResultStatus === 'CONFLICT'
+            ? 'CONFL'
+            : coaResultStatus === 'PARTIAL_ALIGN'
+              ? 'PART'
+              : 'WAIT',
+    },
+    {
       id: 'final',
       label: 'Final Trade Desk',
       icon: <ShieldCheck className="w-4 h-4" />,
-      meta: analysis?.using924Anchor ? '9:27' : '15m',
+      meta: analysis?.using924Anchor ? '9:25' : '15m',
     },
     {
       id: 'paper',
@@ -112,6 +140,19 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       label: 'AI Trade Brain',
       icon: <Brain className="w-4 h-4" />,
       meta: pendingLimitCount > 0 ? `${pendingLimitCount} Pend` : 'AUTO',
+    },
+    {
+      id: 'news',
+      label: 'News Result',
+      icon: <Newspaper className="w-4 h-4" />,
+      meta:
+        newsBias === 'BULLISH'
+          ? 'BULL'
+          : newsBias === 'BEARISH'
+            ? 'BEAR'
+            : newsBias === 'VOLATILE_RISK'
+              ? 'RISK'
+              : 'LIVE',
     },
     {
       id: 'history',
@@ -139,7 +180,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   };
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#0E141F] border-r border-slate-800/90 text-slate-200">
+    <div className="flex flex-col h-full w-full overflow-x-hidden bg-[#0E141F] border-r border-slate-800/90 text-slate-200">
       {/* Brand Row */}
       <div className="h-14 px-4 border-b border-slate-800/90 flex items-center justify-between shrink-0">
         <button
@@ -186,11 +227,13 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
                 {item.meta && (
                   <span
                     className={`text-[10px] font-mono tabular-nums ${
-                      item.meta === 'AUTO'
+                      item.meta === 'AUTO' || item.meta === 'ALIGN'
                         ? 'text-emerald-400 font-semibold'
-                        : item.meta.includes('Pend')
-                          ? 'text-amber-300 font-semibold'
-                          : 'text-slate-500'
+                        : item.meta === 'CONFL'
+                          ? 'text-rose-400 font-semibold'
+                          : item.meta.includes('Pend') || item.meta === 'PART'
+                            ? 'text-amber-300 font-semibold'
+                            : 'text-slate-500'
                     }`}
                   >
                     {item.meta}
@@ -341,33 +384,6 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
             </div>
           )}
         </div>
-      </div>
-
-      {/* Bottom AI Trade Brain Live Status Footer */}
-      <div className="p-3 border-t border-slate-800/90 space-y-2 shrink-0 bg-[#0B0F17]/70">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="text-slate-400 font-medium inline-flex items-center gap-1.5">
-            <Brain className="w-3.5 h-3.5 text-emerald-400" />
-            AI Trade Brain
-          </span>
-          <span className="font-mono text-emerald-400">
-            {aiReviewing ? 'Reviewing...' : 'All-Day ON'}
-          </span>
-        </div>
-
-        <div className="text-[10px] font-mono text-slate-400 flex items-center justify-between">
-          <span>LIMIT Orders Only</span>
-          <span>{recoveredOrdersCount} auto-fixed</span>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => handleNavClick('ai-brain')}
-          className="w-full py-1.5 px-2.5 rounded-md text-xs font-semibold bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-300 border border-emerald-500/40 inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
-        >
-          <Brain className="w-3.5 h-3.5" />
-          Open AI Trade Brain
-        </button>
       </div>
     </div>
   );

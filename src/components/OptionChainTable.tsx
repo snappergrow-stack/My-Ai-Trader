@@ -199,8 +199,8 @@ export const OptionChainTable: React.FC<OptionChainTableProps> = ({
                         <div className="text-[9px] font-sans font-semibold mt-0.5 tracking-tight space-x-1">
                           {row.isResistance && <span className="text-rose-400">RES</span>}
                           {row.isSupport && <span className="text-emerald-400">SUP</span>}
-                          {row.is924Resistance && <span className="text-amber-300">9:27R</span>}
-                          {row.is924Support && <span className="text-sky-300">9:27S</span>}
+                          {row.is924Resistance && <span className="text-amber-300">9:25R</span>}
+                          {row.is924Support && <span className="text-sky-300">9:25S</span>}
                         </div>
                       )}
                     </td>

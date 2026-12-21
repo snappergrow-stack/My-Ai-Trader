@@ -70,7 +70,7 @@ export const EorEos927View: React.FC<EorEos927ViewProps> = ({
           {/* Live Spot */}
           <div className="bg-[#0B0F17] border border-slate-800 rounded-lg px-3.5 py-3">
             <div className="text-[11px] text-slate-400">
-              {anchor ? '9:27 Spot' : 'Live Spot'}
+              {anchor ? '9:25 Spot' : 'Live Spot'}
             </div>
             <div className="text-base font-bold font-mono tabular-nums text-white mt-0.5">
               {refSpot.toFixed(2)}

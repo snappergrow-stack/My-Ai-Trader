@@ -7,6 +7,7 @@ import {
   RefreshCw,
   SkipBack,
   SkipForward,
+  Trash2,
 } from 'lucide-react';
 import {
   type GoogleSheetsStatus,
@@ -31,6 +32,7 @@ interface HistoryViewProps {
   onSaveCurrentNow: () => void;
   onReconnectSheets?: () => void;
   onOpenCloudServer?: () => void;
+  onDeleteDateData?: (dateKey: string) => Promise<void>;
 }
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
@@ -42,10 +44,54 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   onSaveCurrentNow,
   onReconnectSheets,
   onOpenCloudServer,
+  onDeleteDateData,
 }) => {
   const [symbolFilter] = useState<IndexSymbol>('NIFTY');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [deleteDateKey, setDeleteDateKey] = useState<string>('');
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deletingDate, setDeletingDate] = useState(false);
+
+  const availableDateKeys = useMemo(() => {
+    const map = new Map<string, { logs: number; chains: number }>();
+    const fmtIstDate = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    for (const s of snapshots) {
+      const raw = String(s.dateIst || '').trim();
+      let dk = '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+        dk = raw;
+      } else if (s.sheetTabName && /^(\d{4}-\d{2}-\d{2})_/.test(s.sheetTabName)) {
+        dk = s.sheetTabName.match(/^(\d{4}-\d{2}-\d{2})_/)![1];
+      } else if (raw) {
+        const parsed = new Date(raw);
+        if (!Number.isNaN(parsed.getTime())) {
+          dk = fmtIstDate.format(parsed);
+        }
+      }
+      if (!dk && s.capturedAtMs > 0) {
+        dk = fmtIstDate.format(new Date(s.capturedAtMs));
+      }
+      if (!dk) continue;
+      const cur = map.get(dk) ?? { logs: 0, chains: 0 };
+      cur.logs += 1;
+      if (s.strikes.length > 0 || s.hasChainData) cur.chains += 1;
+      map.set(dk, cur);
+    }
+    return Array.from(map.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([dateKey, counts]) => ({ dateKey, ...counts }));
+  }, [snapshots]);
+
+  const effectiveDeleteDate =
+    deleteDateKey && availableDateKeys.some((d) => d.dateKey === deleteDateKey)
+      ? deleteDateKey
+      : availableDateKeys[0]?.dateKey ?? '';
 
   const filteredLogs = useMemo(() => {
     const list = snapshots.filter((s) => s.symbol === symbolFilter);
@@ -109,7 +155,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             <div className="text-xs text-slate-400 font-mono tabular-nums">
               5m Logs: {sheetsStatus?.logRowsCount ?? snapshots.length} rows
               <span className="mx-2 text-slate-600" aria-hidden="true">·</span>
-              15m Option Chains: {sheetsStatus?.chainBatchesCount ?? replayableChains.length} batches ({sheetsStatus?.chainRowsCount ?? 0} strike rows)
+              5m Option Chains: {sheetsStatus?.chainBatchesCount ?? replayableChains.length} batches ({sheetsStatus?.chainRowsCount ?? 0} strike rows)
               <span className="mx-2 text-slate-600" aria-hidden="true">·</span>
               Background Scheduler: {sheetsStatus?.windowActive ? 'ACTIVE (08:50–15:45 IST)' : 'Armed for 08:50–15:45 IST'}
             </div>
@@ -160,7 +206,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </span>
           </div>
           <span className="text-xs text-slate-400 font-mono tabular-nums">
-            {filteredLogs.length} log entries · {replayableChains.length} 15m option chains
+            {filteredLogs.length} log entries · {replayableChains.length} 5m option chains
           </span>
         </div>
 
@@ -212,7 +258,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           <p className="text-xs text-slate-400 max-w-md mx-auto">
             Separate date tabs (<span className="font-mono text-slate-200">YYYY-MM-DD_Log_5m</span> &amp;{' '}
             <span className="font-mono text-slate-200">YYYY-MM-DD_Chain_15m</span>) automatically record 5-minute logs
-            and 15-minute option chains during 08:50 AM – 03:45 PM IST. Click &ldquo;Save Log + Chain Now&rdquo; to
+            and 5-minute option chains during 08:50 AM – 03:45 PM IST. Click &ldquo;Save Log + Chain Now&rdquo; to
             write a snapshot immediately.
           </p>
           <button
@@ -225,7 +271,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         </div>
       ) : (
         <>
-          {/* Time-Travel Scrubber for 15-Minute Option Chain Replay */}
+          {/* Time-Travel Scrubber for 5-Minute Option Chain Replay */}
           {activeSnapshot && (
             <div className="bg-[#111722] border border-slate-800 rounded-lg p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -250,7 +296,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 whitespace-nowrap cursor-pointer"
                   >
                     {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                    {isPlaying ? 'Pause Replay' : 'Replay 15m Chains'}
+                    {isPlaying ? 'Pause Replay' : 'Replay 5m Chains'}
                   </button>
                   <button
                     type="button"
@@ -300,7 +346,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             basis={basis}
             loading={loading}
             activeId={activeSnapshot?.id ?? null}
-            headerNote="Click any 15m Chain / 9:27 Anchor row to replay its option chain below"
+            headerNote="Click any 5m Chain / 9:25 Anchor row to replay its option chain below"
             spreadsheetUrl={sheetsStatus?.spreadsheetUrl ?? null}
             showOpenSheetButton={false}
             onSelectSnapshot={(snap) => {
@@ -324,6 +370,85 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </div>
           )}
         </>
+      )}
+
+      {/* Delete Sheet Data by Date (Strictly Preserves Trade_Journal & Taken Trades) */}
+      {onDeleteDateData && availableDateKeys.length > 0 && (
+        <section className="bg-[#111722] border border-rose-900/45 rounded-lg p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Trash2 className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  Delete Sheet Data by Date (Trades Safe Rahengi)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Dropdown se date select karein — us din ka <span className="font-mono text-slate-300">5m Log</span> aur{' '}
+                  <span className="font-mono text-slate-300">5m Option Chain</span> data delete hoga. Li hui trades (
+                  <span className="font-mono text-emerald-300">Trade_Journal</span>) bilkul safe rahengi.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={effectiveDeleteDate}
+              onChange={(e) => {
+                setDeleteDateKey(e.target.value);
+                setConfirmingDelete(false);
+              }}
+              aria-label="Select date to delete sheet data"
+              className="w-full sm:w-auto max-w-full min-w-0 bg-[#0B0F17] border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-rose-500"
+            >
+              {availableDateKeys.map((d) => (
+                <option key={d.dateKey} value={d.dateKey}>
+                  {d.dateKey} ({d.logs} logs · {d.chains} chains)
+                </option>
+              ))}
+            </select>
+
+            {!confirmingDelete ? (
+              <button
+                type="button"
+                disabled={!effectiveDeleteDate || deletingDate}
+                onClick={() => setConfirmingDelete(true)}
+                className="px-3.5 py-2 text-xs font-semibold rounded-md bg-rose-600/20 hover:bg-rose-600/35 text-rose-200 border border-rose-500/45 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete Selected Date Data
+              </button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={deletingDate}
+                  onClick={async () => {
+                    if (!effectiveDeleteDate) return;
+                    setDeletingDate(true);
+                    try {
+                      await onDeleteDateData(effectiveDeleteDate);
+                      setConfirmingDelete(false);
+                    } finally {
+                      setDeletingDate(false);
+                    }
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold rounded-md bg-rose-600 hover:bg-rose-500 text-white transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {deletingDate ? 'Deleting...' : `Confirm Delete ${effectiveDeleteDate}`}
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingDate}
+                  onClick={() => setConfirmingDelete(false)}
+                  className="px-3 py-2 text-xs font-medium rounded-md bg-[#0B0F17] border border-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
       )}
     </div>
   );

@@ -9,3 +9,4 @@ coverage/
 data/
 .nifty-runtime-cache.json
 .nifty-session.key
+.nifty-bridge.key

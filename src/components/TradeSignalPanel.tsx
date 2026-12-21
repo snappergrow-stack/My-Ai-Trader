@@ -121,7 +121,7 @@ export const TradeSignalPanel: React.FC<TradeSignalPanelProps> = ({
             <span className="font-mono tabular-nums">Lot {lotSize}</span>
             <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
             <span className={using924Anchor ? 'text-amber-300 font-medium' : 'text-slate-400'}>
-              {using924Anchor ? '9:27 EOS/EOR' : 'Live EOS/EOR'}
+              {using924Anchor ? '9:25 EOS/EOR' : 'Live EOS/EOR'}
             </span>
           </p>
         </div>

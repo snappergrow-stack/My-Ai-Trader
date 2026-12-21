@@ -24,6 +24,17 @@ export interface IndiaVixQuote {
   changePct: number;
 }
 
+export interface CompactCoa2DeskSummary {
+  anchorStrike: number;
+  stateLabel: string;
+  bias: string;
+  status: 'FULL_ALIGN' | 'PARTIAL_ALIGN' | 'CONFLICT' | 'UNDEFINED_WAIT';
+  windowsSummary?: string;
+  newsShortTag?: string;
+  newsRiskHigh?: boolean;
+  briefReason?: string;
+}
+
 interface FinalTradeDeskViewProps {
   setup: FinalTradeDeskSetup;
   expiryDate: string;
@@ -31,6 +42,8 @@ interface FinalTradeDeskViewProps {
   locking924: boolean;
   onLock924Once: () => void;
   onSetSpotLtpAlert: (tier: FinalTradeTierLevel, side: 'CE' | 'PE') => void;
+  coaStatus?: 'FULL_ALIGN' | 'PARTIAL_ALIGN' | 'CONFLICT' | 'UNDEFINED_WAIT';
+  coaSummary?: CompactCoa2DeskSummary | null;
 }
 
 function getVixRegime(vixVal: number): { label: string; note: string; toneClass: string } {
@@ -44,7 +57,7 @@ function getVixRegime(vixVal: number): { label: string; note: string; toneClass:
   if (vixVal <= 18) {
     return {
       label: 'Normal Regime',
-      note: 'Healthy momentum — 9:27 EOS/EOR levels work reliably for both Safe & Ultra Safe.',
+      note: 'Healthy momentum — 9:25 EOS/EOR levels work reliably for both Safe & Ultra Safe.',
       toneClass: 'text-emerald-400',
     };
   }
@@ -81,6 +94,8 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
   locking924,
   onLock924Once,
   onSetSpotLtpAlert,
+  coaStatus,
+  coaSummary,
 }) => {
   const renderSidePanel = (plan: FinalTradeSidePlan, isSupport: boolean) => {
     const accentHeader = isSupport ? 'text-emerald-300' : 'text-rose-300';
@@ -163,7 +178,7 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Option Prices & 9:27 vs Live Comparison */}
+                  {/* Option Prices & 9:25 vs Live Comparison */}
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-800/70 text-[11px] font-mono tabular-nums">
                     <div>
                       <div className="text-[10px] font-sans text-slate-500">
@@ -179,7 +194,7 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
                     </div>
                     <div className="col-span-2 sm:col-span-1">
                       <div className="text-[10px] font-sans text-slate-500">
-                        {setup.using924Data ? '9:27 Level / Live Ref' : 'Live Level'}
+                        {setup.using924Data ? '9:25 Level / Live Ref' : 'Live Level'}
                       </div>
                       <div className="text-slate-300">
                         {tier.triggerSpotPrice.toFixed(1)}
@@ -198,11 +213,19 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
                       <BellRing className="w-3 h-3 text-emerald-400" />
                       Set LTP Alert
                     </button>
-                    <span className="text-[11px] font-mono text-sky-300">
-                      {tier.tier === 'Risky' && setup.scenarioNumber >= 2 && setup.scenarioNumber <= 5
-                        ? 'Auto Paper: Skipped (S2–5)'
-                        : `Auto Paper Armed @ ${tier.triggerSpotPrice.toFixed(1)}`}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
+                      {tier.stopLossSpot !== undefined && (
+                        <span className="text-rose-300">
+                          SL {tier.stopLossSpot.toFixed(1)}
+                          {tier.stopLossLabel ? ` (${tier.stopLossLabel})` : ''}
+                        </span>
+                      )}
+                      <span className="text-sky-300">
+                        {tier.tier === 'Risky' && setup.scenarioNumber >= 2 && setup.scenarioNumber <= 5
+                          ? 'Auto Paper: Skipped (S2–5)'
+                          : `Auto Paper Armed @ ${tier.triggerSpotPrice.toFixed(1)}`}
+                      </span>
+                    </div>
                   </div>
                 </div>
               );
@@ -229,38 +252,38 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {setup.using924Data ? (
+          {setup.using924Data && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500/10 border border-amber-500/35 text-xs font-medium text-amber-200 font-mono tabular-nums">
                 <Lock className="w-3.5 h-3.5 text-amber-400" />
-                9:27 Locked ({setup.anchorCapturedLabel})
+                9:25 Locked ({setup.anchorCapturedLabel})
               </span>
-            ) : (
-              <button
-                type="button"
-                onClick={onLock924Once}
-                disabled={locking924}
-                className="px-3 py-1.5 text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-slate-950 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
-              >
-                <Clock className="w-3.5 h-3.5" />
-                {locking924 ? 'Locking...' : 'Lock 9:27 Baseline'}
-              </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
         {/* 4-Column Metric Summary */}
         <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80 border-t border-slate-800/80 pt-3">
           <div className="pr-4 py-1">
-            <div className="text-[11px] text-slate-400">Active Scenario (15m Rule)</div>
-            <div className="mt-0.5 text-base font-bold text-emerald-400">
+            <div className="text-[11px] text-slate-400">Active Scenario (COA Result)</div>
+            <div
+              className={`mt-0.5 text-base font-bold ${
+                setup.scenarioNumber === 2 || setup.scenarioNumber === 4 || setup.scenarioNumber === 6
+                  ? 'text-rose-400'
+                  : setup.scenarioNumber === 3 || setup.scenarioNumber === 5 || setup.scenarioNumber === 7
+                    ? 'text-emerald-400'
+                    : setup.scenarioNumber === 8 || setup.scenarioNumber === 9
+                      ? 'text-amber-300'
+                      : 'text-sky-300'
+              }`}
+            >
               Scenario {setup.scenarioNumber}
             </div>
             <div className="text-[11px] text-slate-300">{setup.scenarioBias}</div>
           </div>
 
           <div className="px-0 lg:px-4 py-1">
-            <div className="text-[11px] text-slate-400">9:27 Support EOS</div>
+            <div className="text-[11px] text-slate-400">9:25 Support EOS</div>
             <div className="mt-0.5 text-base font-bold font-mono tabular-nums text-sky-300">
               {setup.anchorSupportEos.toFixed(2)}
             </div>
@@ -270,7 +293,7 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
           </div>
 
           <div className="pr-4 lg:px-4 py-1">
-            <div className="text-[11px] text-slate-400">9:27 Resistance EOR</div>
+            <div className="text-[11px] text-slate-400">9:25 Resistance EOR</div>
             <div className="mt-0.5 text-base font-bold font-mono tabular-nums text-amber-300">
               {setup.anchorResistanceEor.toFixed(2)}
             </div>
@@ -302,25 +325,97 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
           </div>
         </div>
 
-        {!setup.using924Data && (
-          <div className="flex items-center gap-2 text-xs text-amber-200 bg-amber-950/25 border border-amber-500/30 rounded px-3 py-2">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span>
-              9:27 AM IST data is not locked yet for today — currently previewing EOR/EOS from the live chain. Auto-captures at 09:27 AM IST or click Lock 9:27 Baseline above.
-            </span>
-          </div>
-        )}
-
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-xs">
           <div className="flex flex-wrap items-center gap-2 text-slate-300">
-            <Crosshair className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="font-semibold text-white">Auto Paper Engine ON:</span>
+            <Crosshair
+              className={`w-3.5 h-3.5 shrink-0 ${
+                coaStatus === 'FULL_ALIGN' || coaStatus === 'PARTIAL_ALIGN'
+                  ? 'text-emerald-400'
+                  : 'text-amber-400'
+              }`}
+            />
+            <span className="font-semibold text-white">
+              {coaStatus === 'FULL_ALIGN'
+                ? 'Auto Paper Engine ON (Full Align):'
+                : coaStatus === 'PARTIAL_ALIGN'
+                  ? 'Auto Paper Engine ON (Soft Align):'
+                  : 'Auto Paper Engine BLOCKED:'}
+            </span>
             <span className="font-mono tabular-nums">
-              Spot {setup.spotPrice.toFixed(1)} · Auto-executes LIMIT OTM Sell immediately when Spot hits Safe/Ultra EOR/EOS levels.
+              Spot {setup.spotPrice.toFixed(1)} ·{' '}
+              {coaStatus === 'FULL_ALIGN' || coaStatus === 'PARTIAL_ALIGN'
+                ? 'Allowed in [S-1 EOS ↔ R+1 EOR] (09:25–15:00 IST).'
+                : `Waiting Soft/Full Align — never opposite (Now: ${coaStatus ?? 'WAIT'}).`}
             </span>
           </div>
         </div>
       </section>
+
+      {/* Ultra-compact COA 2.0 Strip (placed right before Support / Resistance) */}
+      {coaSummary && (
+        <div className="bg-[#0E141F] border border-slate-800 rounded-lg px-3.5 py-2 space-y-1 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono tabular-nums">
+              <span className="text-[11px] font-sans font-semibold text-slate-400 uppercase tracking-wide">
+                COA 2.0
+              </span>
+              <span className="text-white font-bold">
+                ATM {coaSummary.anchorStrike}: {coaSummary.stateLabel}
+              </span>
+              <span className="text-slate-500">·</span>
+              <span
+                className={
+                  coaSummary.bias === 'BULLISH'
+                    ? 'text-emerald-300 font-semibold'
+                    : coaSummary.bias === 'BEARISH'
+                      ? 'text-rose-300 font-semibold'
+                      : 'text-slate-300'
+                }
+              >
+                {coaSummary.bias}
+              </span>
+              <span className="text-slate-500">·</span>
+              <span
+                className={`px-1.5 py-0.5 text-[10px] rounded border font-bold ${
+                  coaSummary.status === 'FULL_ALIGN'
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : coaSummary.status === 'PARTIAL_ALIGN'
+                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                      : coaSummary.status === 'CONFLICT'
+                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                        : 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                }`}
+              >
+                {coaSummary.status === 'PARTIAL_ALIGN' ? 'SOFT_ALIGN' : coaSummary.status}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] tabular-nums">
+              {coaSummary.windowsSummary && (
+                <span className="text-slate-400">{coaSummary.windowsSummary}</span>
+              )}
+              {coaSummary.newsShortTag && (
+                <span
+                  className={`px-1.5 py-0.5 rounded border ${
+                    coaSummary.newsRiskHigh
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                      : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {coaSummary.newsShortTag}
+                </span>
+              )}
+            </div>
+          </div>
+          {coaSummary.briefReason && (
+            <div className="text-[11px] text-slate-400 leading-snug">
+              {coaSummary.briefReason}
+              {coaSummary.newsRiskHigh
+                ? ' · News risk high hai — tight SL & caution active.'
+                : ''}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Main 2-Column Risky / Safe / Ultra Safe Trade Price Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">

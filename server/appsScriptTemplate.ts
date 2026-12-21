@@ -1,29 +1,46 @@
 /**
- * Generates a ready-to-paste Google Apps Script (`Code.gs`) bound to the user's Google Sheet.
- * Enables:
- *  1) Zero-expiry 24/7 Google Sheets writes & boot-time hydration (never limited by 60m OAuth tokens)
- *  2) Optional Google Cloud time-driven keep-alive trigger so the published server runs autonomously
- *     even when the user's phone is completely off.
+ * Generates a single, self-contained, error-free Google Apps Script (`Code.gs`)
+ * bound to the user's Google Sheet. Google Apps Script automatically detects all
+ * required scopes (Sheets, Triggers, UrlFetchApp) — no manual `appsscript.json` edit needed.
  */
+export function buildGoogleAppsScriptManifestJson(): string {
+  return JSON.stringify(
+    {
+      timeZone: 'Asia/Kolkata',
+      dependencies: {},
+      exceptionLogging: 'STACKDRIVER',
+      runtimeVersion: 'V8',
+      webapp: {
+        executeAs: 'USER_DEPLOYING',
+        access: 'ANYONE_ANONYMOUS',
+      },
+      oauthScopes: [
+        'https://www.googleapis.com/auth/spreadsheets',
+        'https://www.googleapis.com/auth/script.external_request',
+        'https://www.googleapis.com/auth/script.scriptapp',
+      ],
+    },
+    null,
+    2
+  );
+}
+
 export function buildGoogleAppsScriptTemplate(params: {
   bridgeSecret: string;
   serverBaseUrl: string;
   spreadsheetId?: string | null;
 }): string {
-  const safeSecret = params.bridgeSecret.replace(/['"\\]/g, '');
-  const safeServerUrl = params.serverBaseUrl.replace(/\/+$/, '').replace(/['"\\]/g, '');
-  const safeSheetId = (params.spreadsheetId || '').replace(/['"\\]/g, '');
+  const safeSecret = params.bridgeSecret.replace(/['"\\\r\n]/g, '').trim();
+  const safeServerUrl = params.serverBaseUrl.replace(/\/+$/, '').replace(/['"\\\r\n]/g, '').trim();
+  const safeSheetId = (params.spreadsheetId || '').replace(/['"\\\r\n]/g, '').trim();
 
   return `// =========================================================================
-// My AI TRADER — 24/7 Autonomous Google Sheet Bridge & Auto-Tick Trigger
-// 1. Open your Google Sheet -> Extensions -> Apps Script -> paste this code
-// 2. Click Save -> Deploy -> New deployment -> Web app
-//    - Execute as: Me
-//    - Who has access: Anyone
-// 3. Copy the Web App URL (https://script.google.com/macros/s/.../exec)
-//    and paste it inside My AI TRADER -> Cloud Server -> Connect 24/7 Bridge.
-// 4. (Optional for 24/7 phone-off auto-capture): Select "setupAutoMarketTrigger"
-//    above and click Run once to arm a 1-minute / 5-minute Google Cloud trigger.
+// My AI TRADER — Single-File 24/7 Google Sheet Bridge (Code.gs)
+// 1. Open your Google Sheet -> Extensions -> Apps Script
+// 2. Replace everything in Code.gs with this code -> rename project -> Save
+// 3. Deploy -> New deployment -> Web app (Execute as: Me, Access: Anyone)
+// 4. Copy the Web App URL & paste in My AI TRADER -> Cloud Server
+// 5. Select "setupAutoMarketTrigger" -> Run once (allows 1-min market ticks)
 // =========================================================================
 
 var BRIDGE_SECRET = '${safeSecret}';
@@ -59,7 +76,7 @@ function getTargetSpreadsheet_() {
   var active = SpreadsheetApp.getActiveSpreadsheet();
   if (active) return active;
   if (TARGET_SPREADSHEET_ID) return SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
-  throw new Error('Open this Apps Script inside your Google Sheet or set TARGET_SPREADSHEET_ID.');
+  throw new Error('Open this script from your Google Sheet (Extensions -> Apps Script).');
 }
 
 function ensureTabWithHeaders_(ss, title, headers, bgHex) {
@@ -89,7 +106,7 @@ function jsonOut_(obj) {
 function doGet(e) {
   try {
     var secret = (e && e.parameter && e.parameter.secret) || '';
-    if (secret !== BRIDGE_SECRET) {
+    if (String(secret).trim() !== BRIDGE_SECRET) {
       return jsonOut_({ ok: false, error: 'Unauthorized bridge secret' });
     }
     var action = (e && e.parameter && e.parameter.action) || 'hydrate';
@@ -126,6 +143,9 @@ function doGet(e) {
       if (ls && ls.getLastRow() > 1) {
         var vals = ls.getRange(2, 1, ls.getLastRow() - 1, 25).getValues();
         for (var r = 0; r < vals.length; r++) {
+          if (vals[r][1] instanceof Date) {
+            vals[r][1] = Utilities.formatDate(vals[r][1], 'Asia/Kolkata', 'yyyy-MM-dd');
+          }
           logRows.push({ tab: logSheets[l], row: vals[r] });
         }
       }
@@ -174,10 +194,14 @@ function doGet(e) {
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  var hasLock = false;
   try {
+    hasLock = lock.tryLock(15000);
+    if (!hasLock) {
+      return jsonOut_({ ok: false, error: 'Sheet busy, please retry.' });
+    }
     var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    if (payload.secret !== BRIDGE_SECRET) {
+    if (String(payload.secret || '').trim() !== BRIDGE_SECRET) {
       return jsonOut_({ ok: false, error: 'Unauthorized bridge secret' });
     }
     var ss = getTargetSpreadsheet_();
@@ -244,43 +268,85 @@ function doPost(e) {
       return jsonOut_({ ok: true });
     }
 
+    if (action === 'deleteDateData') {
+      var dateKey = String(payload.dateKey || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) && dateKey) {
+        var parsedDk = new Date(dateKey);
+        if (!isNaN(parsedDk.getTime())) {
+          dateKey = Utilities.formatDate(parsedDk, 'Asia/Kolkata', 'yyyy-MM-dd');
+        }
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+        return jsonOut_({ ok: false, error: 'Invalid dateKey format (expected YYYY-MM-DD)' });
+      }
+      var targetTabs = [dateKey + '_Log_5m', dateKey + '_Chain_15m'];
+      var deletedTabs = [];
+      for (var tIdx = 0; tIdx < targetTabs.length; tIdx++) {
+        var tName = targetTabs[tIdx];
+        if (tName === TRADE_JOURNAL_TAB || tName === APP_STATE_TAB) continue;
+        var sh = ss.getSheetByName(tName);
+        if (sh) {
+          // Ensure spreadsheet always keeps at least 1 sheet tab
+          if (ss.getSheets().length <= 1) {
+            ensureTabWithHeaders_(ss, TRADE_JOURNAL_TAB, JOURNAL_HEADERS, '#1E293B');
+          }
+          ss.deleteSheet(sh);
+          deletedTabs.push(tName);
+        }
+      }
+      return jsonOut_({ ok: true, deletedTabs: deletedTabs });
+    }
+
     return jsonOut_({ ok: false, error: 'Unknown action: ' + action });
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err) });
   } finally {
-    lock.releaseLock();
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
   }
 }
 
-// Run ONCE from Apps Script editor to keep your Published App Server awake & auto-capturing during 08:45-15:50 IST!
 function setupAutoMarketTrigger() {
+  var ss = getTargetSpreadsheet_();
+  Logger.log('Connected Sheet: ' + ss.getName());
+
   var triggers = ScriptApp.getProjectTriggers();
   for (var i = 0; i < triggers.length; i++) {
     if (triggers[i].getHandlerFunction() === 'autoTickMarketServer') {
       ScriptApp.deleteTrigger(triggers[i]);
     }
   }
+
   ScriptApp.newTrigger('autoTickMarketServer')
     .timeBased()
     .everyMinutes(1)
     .create();
+
+  Logger.log('READY: 1-minute autoTickMarketServer trigger created (Mon-Fri 08:00-16:00 IST).');
 }
 
 function autoTickMarketServer() {
   if (!SERVER_URL || SERVER_URL.indexOf('https://') !== 0) return;
-  var now = new Date();
-  var istStr = Utilities.formatDate(now, 'Asia/Kolkata', 'HH:mm');
-  var parts = istStr.split(':');
-  var mins = Number(parts[0]) * 60 + Number(parts[1]);
-  // Run during 08:45 - 15:50 IST (Mon-Fri)
-  var day = Utilities.formatDate(now, 'Asia/Kolkata', 'u');
-  if (day === '6' || day === '7') return;
-  if (mins < 525 || mins > 950) return;
+  try {
+    var now = new Date();
+    var dayName = Utilities.formatDate(now, 'Asia/Kolkata', 'EEE');
+    if (dayName === 'Sat' || dayName === 'Sun') return;
 
-  UrlFetchApp.fetch(SERVER_URL + '/api/cron/tick', {
-    method: 'post',
-    muteHttpExceptions: true
-  });
+    var istStr = Utilities.formatDate(now, 'Asia/Kolkata', 'HH:mm');
+    var parts = istStr.split(':');
+    var mins = Number(parts[0]) * 60 + Number(parts[1]);
+    if (mins < 480 || mins > 960) return;
+
+    UrlFetchApp.fetch(SERVER_URL + '/api/cron/tick', {
+      method: 'post',
+      contentType: 'application/json',
+      payload: '{}',
+      muteHttpExceptions: true
+    });
+  } catch (err) {
+    Logger.log('autoTickMarketServer warning: ' + String(err));
+  }
 }
 `;
 }

@@ -8,21 +8,29 @@ import {
   INDEX_CONFIG,
   type AnalysisBasis,
   type DataSourceType,
+  type HistorySnapshotCandidate,
   type IndexSymbol,
   type OptionChainPayload,
   type ShiftState,
   type StrikeRow,
 } from '../src/lib/ltpEngine.ts';
+import { evaluateCoaAlignment } from '../src/lib/coaAlignmentEngine.ts';
 import {
   DEFAULT_PAPER_BOOK_STATE,
   evaluatePaperTradingTick,
   normalizePaperBookState,
+  type CoaAutoTradeGate,
   type PaperBookState,
 } from '../src/lib/paperTrading.ts';
+import {
+  evaluateNewsTradeGate,
+  type MarketNewsResult,
+} from '../src/lib/marketNews.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const RUNTIME_CACHE_FILE = path.resolve(__dirname, '..', '.nifty-runtime-cache.json');
+const BRIDGE_KEY_FILE = path.resolve(__dirname, '..', '.nifty-bridge.key');
 
 export type SheetTriggerType = 'AUTO_5M' | 'AUTO_15M' | 'AUTO_924' | 'AUTO_927' | 'MANUAL';
 export type TradePlanStatus = 'planned' | 'active' | 'target_hit' | 'sl_hit' | 'closed';
@@ -136,7 +144,7 @@ const TRADE_JOURNAL_TAB = 'Trade_Journal';
 export const AUTO_SAVE_START_MIN = 8 * 60 + 50;
 export const AUTO_SAVE_END_MIN = 15 * 60 + 45;
 export const LOG_INTERVAL_MINUTES = 5;
-export const CHAIN_INTERVAL_MINUTES = 15;
+export const CHAIN_INTERVAL_MINUTES = 5;
 
 export function getLogTabName(dateIst: string): string {
   return `${dateIst}_Log_5m`;
@@ -144,6 +152,23 @@ export function getLogTabName(dateIst: string): string {
 
 export function getChainTabName(dateIst: string): string {
   return `${dateIst}_Chain_15m`;
+}
+
+function normalizeDateKeyIst(raw: unknown, capturedAtMs = 0, fallbackTabName = ''): string {
+  const s = String(raw ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const tabMatch = fallbackTabName.match(/^(\d{4}-\d{2}-\d{2})_/);
+  if (tabMatch) return tabMatch[1];
+  if (s) {
+    const parsed = new Date(s);
+    if (!Number.isNaN(parsed.getTime())) {
+      return getIstClockDetails(parsed).dateKey;
+    }
+  }
+  if (capturedAtMs > 0) {
+    return getIstClockDetails(new Date(capturedAtMs)).dateKey;
+  }
+  return s;
 }
 
 const LOG_HEADERS = [
@@ -221,6 +246,8 @@ const JOURNAL_HEADERS = [
 
 export function getIstClockDetails(date = new Date()): {
   dateKey: string;
+  dayName: string;
+  isWeekday: boolean;
   hour: number;
   minute: number;
   second: number;
@@ -230,6 +257,7 @@ export function getIstClockDetails(date = new Date()): {
 } {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Kolkata',
+    weekday: 'short',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -240,6 +268,8 @@ export function getIstClockDetails(date = new Date()): {
   }).formatToParts(date);
 
   const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+  const dayName = parts.find((p) => p.type === 'weekday')?.value || 'Mon';
+  const isWeekday = dayName !== 'Sat' && dayName !== 'Sun';
   const yyyy = get('year');
   const mm = get('month');
   const dd = get('day');
@@ -250,12 +280,15 @@ export function getIstClockDetails(date = new Date()): {
 
   return {
     dateKey: `${yyyy}-${mm}-${dd}`,
+    dayName,
+    isWeekday,
     hour: hh,
     minute: mi,
     second: ss,
     minutesOfDay,
     timeLabel: `${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}:${String(ss).padStart(2, '0')} IST`,
-    inAutoSaveWindow: minutesOfDay >= AUTO_SAVE_START_MIN && minutesOfDay <= AUTO_SAVE_END_MIN,
+    inAutoSaveWindow:
+      isWeekday && minutesOfDay >= AUTO_SAVE_START_MIN && minutesOfDay <= AUTO_SAVE_END_MIN,
   };
 }
 
@@ -270,10 +303,39 @@ let activeSpreadsheetUrl: string | null = null;
 let knownSheetTabs = new Map<string, number>(); // title -> sheetId
 let lastSyncError: string | null = null;
 
+function loadOrCreatePersistentBridgeSecret(): string {
+  const envSecret = (process.env['SHEETS_BRIDGE_SECRET'] || '').trim();
+  if (envSecret.length >= 12) return envSecret;
+  try {
+    if (fs.existsSync(BRIDGE_KEY_FILE)) {
+      const existing = fs.readFileSync(BRIDGE_KEY_FILE, 'utf8').trim();
+      if (existing.length >= 12) return existing;
+    }
+  } catch {
+    // ignore read errors
+  }
+  const generated = crypto.randomBytes(16).toString('hex');
+  try {
+    fs.writeFileSync(BRIDGE_KEY_FILE, generated, { mode: 0o600 });
+  } catch {
+    // ignore write errors
+  }
+  return generated;
+}
+
+function savePersistentBridgeSecret(secret: string): void {
+  const cleaned = secret.trim();
+  if (cleaned.length < 12) return;
+  try {
+    fs.writeFileSync(BRIDGE_KEY_FILE, cleaned, { mode: 0o600 });
+  } catch {
+    // ignore write errors
+  }
+}
+
 // 24/7 Zero-Expiry Google Apps Script Bridge state (persisted locally + env override)
 let bridgeUrl: string | null = validateAppsScriptBridgeUrl(process.env['SHEETS_BRIDGE_URL'] || '');
-let bridgeSecret: string =
-  (process.env['SHEETS_BRIDGE_SECRET'] || '').trim() || crypto.randomBytes(16).toString('hex');
+let bridgeSecret: string = loadOrCreatePersistentBridgeSecret();
 let bridgeLastSyncIst: string | null = null;
 let bridgeLastError: string | null = null;
 let bridgeWritesCount = 0;
@@ -497,6 +559,7 @@ function loadRuntimeCache(): void {
     }
     if (!process.env['SHEETS_BRIDGE_SECRET'] && typeof data.bridgeSecret === 'string' && data.bridgeSecret.length >= 12) {
       bridgeSecret = data.bridgeSecret;
+      savePersistentBridgeSecret(data.bridgeSecret);
     }
     if (typeof data.bridgeLastSyncIst === 'string') bridgeLastSyncIst = data.bridgeLastSyncIst;
     if (typeof data.bridgeWritesCount === 'number') bridgeWritesCount = data.bridgeWritesCount;
@@ -944,7 +1007,9 @@ export async function syncFromGoogleSheets(token: string): Promise<void> {
 
         if (capturedAtMs > 0 && triggerType === 'AUTO_15M') {
           const clk = getIstClockDetails(new Date(capturedAtMs));
-          completed15mBuckets.add(`${symbol}:${clk.dateKey}:${Math.floor(clk.minutesOfDay / 15)}`);
+          completed15mBuckets.add(
+            `${symbol}:${clk.dateKey}:${Math.floor(clk.minutesOfDay / CHAIN_INTERVAL_MINUTES)}`
+          );
         }
       }
     } else if (rangeName.includes('_Log_5m')) {
@@ -960,7 +1025,7 @@ export async function syncFromGoogleSheets(token: string): Promise<void> {
 
         loadedLogs.push({
           id,
-          dateIst: String(r[1] || ''),
+          dateIst: normalizeDateKeyIst(r[1], capturedAtMs, cleanTab),
           timeIst: String(r[2] || ''),
           capturedAtMs,
           triggerType,
@@ -1599,7 +1664,9 @@ export async function hydrateFromAppsScriptBridge(): Promise<boolean> {
       strikesByBatch.set(batchId, list);
       if (capturedAtMs > 0 && triggerType === 'AUTO_15M') {
         const clk = getIstClockDetails(new Date(capturedAtMs));
-        completed15mBuckets.add(`NIFTY:${clk.dateKey}:${Math.floor(clk.minutesOfDay / 15)}`);
+        completed15mBuckets.add(
+          `NIFTY:${clk.dateKey}:${Math.floor(clk.minutesOfDay / CHAIN_INTERVAL_MINUTES)}`
+        );
       }
     }
 
@@ -1614,9 +1681,10 @@ export async function hydrateFromAppsScriptBridge(): Promise<boolean> {
       const triggerType = (String(r[4] || 'AUTO_5M') as SheetTriggerType);
       const strikes = strikesByBatch.get(id) ?? [];
 
+      const normalizedDate = normalizeDateKeyIst(r[1], capturedAtMs, item.tab || '');
       hydratedLogs.push({
         id,
-        dateIst: String(r[1] || ''),
+        dateIst: normalizedDate,
         timeIst: String(r[2] || ''),
         capturedAtMs,
         triggerType,
@@ -1639,7 +1707,7 @@ export async function hydrateFromAppsScriptBridge(): Promise<boolean> {
         recommendedAction: String(r[22] || ''),
         source: (String(r[23] || 'nse_live') as DataSourceType),
         hasChainData: String(r[24] || '').toUpperCase() === 'YES' || strikes.length > 0,
-        sheetTabName: item.tab || getLogTabName(String(r[1] || '')),
+        sheetTabName: item.tab || getLogTabName(normalizedDate),
         strikes,
       });
 
@@ -1755,19 +1823,28 @@ export async function flushPendingSyncQueueViaBridge(): Promise<number> {
   return flushed;
 }
 
-export async function configureAppsScriptBridge(rawUrl: string): Promise<ReturnType<typeof getBridgeConfigPublic>> {
+export async function configureAppsScriptBridge(
+  rawUrl: string,
+  customSecret?: string | null
+): Promise<ReturnType<typeof getBridgeConfigPublic>> {
   const validated = validateAppsScriptBridgeUrl(rawUrl);
   if (!validated) {
     throw new Error(
       'Invalid Bridge URL. Must be an HTTPS Google Apps Script Web App URL starting with https://script.google.com/macros/'
     );
   }
-  bridgeUrl = validated;
-  bridgeLastError = null;
+  const candidateSecret =
+    customSecret && customSecret.trim().length > 0 ? customSecret.trim() : bridgeSecret;
+  if (candidateSecret.length < 12) {
+    throw new Error('Bridge secret must be at least 12 characters long.');
+  }
+
+  const prevUrl = bridgeUrl;
+  const prevSecret = bridgeSecret;
 
   const pingUrl = new URL(validated);
   pingUrl.searchParams.set('action', 'ping');
-  pingUrl.searchParams.set('secret', bridgeSecret);
+  pingUrl.searchParams.set('secret', candidateSecret);
 
   const res = await fetch(pingUrl.toString(), {
     method: 'GET',
@@ -1779,16 +1856,26 @@ export async function configureAppsScriptBridge(rawUrl: string): Promise<ReturnT
   try {
     parsed = JSON.parse(text);
   } catch {
-    bridgeUrl = null;
+    bridgeUrl = prevUrl;
+    bridgeSecret = prevSecret;
     throw new Error(
-      'Apps Script URL did not return JSON. Make sure Web App is deployed with "Who has access: Anyone" and the exact secret.'
+      'Apps Script URL did not return JSON. Make sure Web App is deployed with "Who has access: Anyone" and save Code.gs + appsscript.json first.'
     );
   }
   if (!res.ok || !parsed?.ok) {
-    bridgeUrl = null;
-    throw new Error(parsed?.error || 'Apps Script Bridge rejected connection (check BRIDGE_SECRET matches).');
+    bridgeUrl = prevUrl;
+    bridgeSecret = prevSecret;
+    throw new Error(
+      parsed?.error === 'Unauthorized bridge secret'
+        ? 'Unauthorized bridge secret: Paste the exact BRIDGE_SECRET from your Apps Script Code.gs (or re-copy Code.gs & deploy a new Web App version).'
+        : parsed?.error || 'Apps Script Bridge rejected connection (check BRIDGE_SECRET matches).'
+    );
   }
 
+  bridgeUrl = validated;
+  bridgeSecret = candidateSecret;
+  savePersistentBridgeSecret(candidateSecret);
+  bridgeLastError = null;
   if (parsed.spreadsheetId) activeSpreadsheetId = parsed.spreadsheetId;
   if (parsed.spreadsheetUrl) activeSpreadsheetUrl = parsed.spreadsheetUrl;
   bridgeLastSyncIst = getIstClockDetails().timeLabel;
@@ -1960,7 +2047,10 @@ export async function recordSnapshotToGoogleSheets(
 
 export function runServerPaperTradingTick(
   payload: OptionChainPayload,
-  anchorPayload: OptionChainPayload | null
+  anchorPayload: OptionChainPayload | null,
+  previousPayload: OptionChainPayload | null = null,
+  historyCandidates: HistorySnapshotCandidate[] = [],
+  newsResult: MarketNewsResult | null = null
 ): void {
   const clock = getIstClockDetails();
   const hasActiveWork =
@@ -1986,6 +2076,58 @@ export function runServerPaperTradingTick(
     Boolean(anchorData),
     manualEsr
   );
+
+  // Verify live scenario against previous option chain snapshot before auto-executing any trade
+  let scenarioVerified = false;
+  if (previousPayload && previousPayload.strikes.length > 0) {
+    const prevAnalysis = analyzeOptionChain(
+      previousPayload,
+      'combined',
+      undefined,
+      anchorData,
+      Boolean(anchorData),
+      manualEsr
+    );
+    scenarioVerified = prevAnalysis.scenario.number === analysis.scenario.number;
+  }
+
+  // Evaluate 4-layer COA Result (COA 1.0 x COA 2.0) — allow FULL_ALIGN OR PARTIAL_ALIGN (Soft Align), never CONFLICT/opposite
+  const coaEval = evaluateCoaAlignment({
+    chain: payload,
+    analysis,
+    historyCandidates,
+    basis: 'combined',
+    anchor924: anchorData,
+    manualEsrValue: manualEsr,
+  });
+  const supportNewsGate = evaluateNewsTradeGate(newsResult, 'SUPPORT');
+  const resNewsGate = evaluateNewsTradeGate(newsResult, 'RESISTANCE');
+  const generalNewsGate = evaluateNewsTradeGate(newsResult);
+
+  const coaSoftOrFull =
+    coaEval.status === 'FULL_ALIGN' || coaEval.status === 'PARTIAL_ALIGN';
+  const serverVerified =
+    Boolean(coaEval.scenarioVerification?.verified) || scenarioVerified;
+  const coaGate: CoaAutoTradeGate = {
+    aligned:
+      coaSoftOrFull &&
+      serverVerified &&
+      coaEval.officialScenario.number === analysis.scenario.number &&
+      !coaEval.officialScenario.disabled &&
+      !coaEval.layer1.contradiction,
+    status: coaEval.status,
+    directionalBias: coaEval.officialScenario.directionalBias,
+    scenarioNumber: coaEval.officialScenario.number,
+    reason: coaEval.headline,
+    coa1Condition: coaEval.coa1SummaryHindi,
+    coa2Condition: coaEval.coa2SummaryHindi,
+    historyContext: coaEval.scenarioVerification?.windowsSummary,
+    newsCondition: generalNewsGate.note,
+    newsBlockedSupport: !supportNewsGate.allowed,
+    newsBlockedResistance: !resNewsGate.allowed,
+    newsShouldTighten: supportNewsGate.shouldTighten || resNewsGate.shouldTighten,
+  };
+
   const setup = buildFinalTradeDeskSetup(payload, analysis, anchorData);
   const prevSpot = lastServerPaperSpot;
   lastServerPaperSpot = payload.spotPrice;
@@ -1996,7 +2138,9 @@ export function runServerPaperTradingTick(
     payload,
     anchorData,
     prevSpot,
-    manualEsr
+    manualEsr,
+    serverVerified,
+    coaGate
   );
   serverPaperBook = nextBook;
   if (events.length > 0) {
@@ -2009,7 +2153,7 @@ export function runServerPaperTradingTick(
  * Background scheduler tick (runs regardless of whether phone/browser is open or restarted).
  * Strictly active during 08:50 AM - 03:45 PM IST:
  *  - Every 5 minutes: saves summary log row to `${YYYY-MM-DD}_Log_5m`
- *  - Every 15 minutes: saves full strike option chain to `${YYYY-MM-DD}_Chain_15m` in the SAME Google Sheet file
+ *  - Every 10 minutes: saves full strike option chain to `${YYYY-MM-DD}_Chain_15m` in the SAME Google Sheet file
  */
 export async function runBackgroundGoogleSheetsAutoSaveTick(
   latestPayloads: Map<IndexSymbol, OptionChainPayload>,
@@ -2042,11 +2186,11 @@ export async function runBackgroundGoogleSheetsAutoSaveTick(
         saveLog: need5m,
         saveChain: need15m,
         triggerType: need15m ? 'AUTO_15M' : 'AUTO_5M',
-        tagPrefix: need15m ? '[15m Chain + 5m Log]' : '[5m Log]',
+        tagPrefix: need15m ? '[5m Chain + 5m Log]' : '[5m Log]',
         anchorPayload: anchor924BySymbol.get(sym) ?? null,
       });
       console.log(
-        `[GoogleSheetsAutoSave] ${sym} @ ${clock.timeLabel} -> ${getLogTabName(clock.dateKey)} (5mLog=${need5m}, 15mChain=${need15m})`
+        `[GoogleSheetsAutoSave] ${sym} @ ${clock.timeLabel} -> ${getLogTabName(clock.dateKey)} (5mLog=${need5m}, 5mChain=${need15m})`
       );
     } catch (err) {
       if (need5m) completed5mBuckets.delete(key5m);
@@ -2068,11 +2212,11 @@ export async function record924AnchorToGoogleSheets(payload: OptionChainPayload)
       saveLog: true,
       saveChain: true,
       triggerType: 'AUTO_927',
-      tagPrefix: '[9:27 AM IST]',
+      tagPrefix: '[9:25 AM IST]',
       anchorPayload: payload,
     });
   } catch (err) {
-    console.error('[GoogleSheetsAutoSave] Error saving 9:27 anchor:', err);
+    console.error('[GoogleSheetsAutoSave] Error saving 9:25 anchor:', err);
   }
 }
 
@@ -2089,6 +2233,7 @@ export function getRestored924AnchorFromSheets(
         s.strikes.length > 0 &&
         (s.triggerType === 'AUTO_927' ||
           s.triggerType === 'AUTO_924' ||
+          s.recommendedAction.startsWith('[9:25 AM IST]') ||
           s.recommendedAction.startsWith('[9:27 AM IST]') ||
           s.recommendedAction.startsWith('[9:24 AM IST]'))
     );
@@ -2102,7 +2247,7 @@ export function getRestored924AnchorFromSheets(
     lotSize: INDEX_CONFIG[match.symbol].lotSize,
     timestamp: match.timeIst,
     source: match.source,
-    feedNote: `Restored 9:27 AM IST snapshot (${match.sheetTabName})`,
+    feedNote: `Restored 9:25 AM IST snapshot (${match.sheetTabName})`,
     strikes: match.strikes,
   };
 }
@@ -2276,6 +2421,128 @@ export async function deleteSheetTradePlan(token: string | null, tradeId: string
     if (cachedTradePlans.length === before) return false;
     await rewriteTradeJournalSheet(token);
     return true;
+  });
+}
+
+export async function deleteSheetDateData(
+  token: string | null,
+  rawDateKey: string
+): Promise<{
+  dateKey: string;
+  removedSnapshots: number;
+  removedQueued: number;
+  deletedTabs: string[];
+  remoteWarning?: string;
+}> {
+  const dateKey = normalizeDateKeyIst(rawDateKey);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    throw new Error('Invalid date format. Expected YYYY-MM-DD.');
+  }
+
+  return enqueueSheetWrite(async () => {
+    const logTab = getLogTabName(dateKey);
+    const chainTab = getChainTabName(dateKey);
+    const matchesDate = (snap: SheetSnapshotJoined): boolean => {
+      if (snap.dateIst === dateKey) return true;
+      if (snap.sheetTabName === logTab || snap.sheetTabName === chainTab) return true;
+      return getIstClockDetails(new Date(snap.capturedAtMs)).dateKey === dateKey;
+    };
+
+    const beforeSnaps = cachedSnapshots.length;
+    cachedSnapshots = cachedSnapshots.filter((s) => !matchesDate(s));
+    const removedSnapshots = beforeSnaps - cachedSnapshots.length;
+
+    const beforeQueue = pendingSyncQueue.length;
+    pendingSyncQueue = pendingSyncQueue.filter((q) => q.dateIst !== dateKey);
+    const removedQueued = beforeQueue - pendingSyncQueue.length;
+
+    const deletedTabs: string[] = [];
+    let remoteWarning: string | undefined;
+
+    // Delete ONLY that date's Log & Option Chain tabs — NEVER touch Trade_Journal or App_State
+    if (bridgeUrl) {
+      try {
+        const res = await postToAppsScriptBridge({
+          action: 'deleteDateData',
+          dateKey,
+          logTab,
+          chainTab,
+        });
+        if (Array.isArray(res.deletedTabs)) {
+          deletedTabs.push(...res.deletedTabs.map((t) => String(t)));
+        }
+      } catch (err) {
+        remoteWarning =
+          err instanceof Error
+            ? `Local cache deleted; Apps Script Bridge needs latest Code.gs to drop Sheet tabs (${err.message})`
+            : 'Local cache deleted; Apps Script Bridge tab delete failed.';
+      }
+    } else if (token && activeSpreadsheetId) {
+      try {
+        const metaRes = await googleApiFetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+            activeSpreadsheetId
+          )}?fields=sheets(properties(sheetId,title))`,
+          token,
+          { method: 'GET' }
+        );
+        const metaJson = (await metaRes.json()) as {
+          sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
+        };
+        const allSheets = metaJson.sheets ?? [];
+        const targets = allSheets.filter((sh) => {
+          const title = sh.properties?.title;
+          return (
+            title === logTab ||
+            title === chainTab
+          );
+        });
+        if (targets.length > 0 && targets.length < allSheets.length) {
+          const requests = targets
+            .map((sh) => sh.properties?.sheetId)
+            .filter((id): id is number => typeof id === 'number')
+            .map((sheetId) => ({ deleteSheet: { sheetId } }));
+          if (requests.length > 0) {
+            await googleApiFetch(
+              `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+                activeSpreadsheetId
+              )}:batchUpdate`,
+              token,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ requests }),
+              }
+            );
+            for (const t of targets) {
+              if (t.properties?.title) deletedTabs.push(t.properties.title);
+            }
+          }
+        } else if (targets.length > 0 && targets.length >= allSheets.length) {
+          // If those are the only tabs left, clear their content below headers instead of deleting the last tab
+          for (const t of targets) {
+            const title = t.properties?.title;
+            if (!title) continue;
+            await googleApiFetch(
+              `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+                activeSpreadsheetId
+              )}/values/${encodeURIComponent(`'${title}'!A2:Z50000`)}:clear`,
+              token,
+              { method: 'POST' }
+            );
+            deletedTabs.push(`${title} (cleared)`);
+          }
+        }
+      } catch (err) {
+        remoteWarning =
+          err instanceof Error
+            ? `Local cache deleted; Google Sheet delete failed (${err.message})`
+            : 'Local cache deleted; Google Sheet delete failed.';
+      }
+    }
+
+    persistRuntimeCache();
+    return { dateKey, removedSnapshots, removedQueued, deletedTabs, remoteWarning };
   });
 }
 

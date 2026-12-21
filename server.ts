@@ -4,11 +4,19 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { buildGoogleAppsScriptTemplate } from './server/appsScriptTemplate.ts';
+import {
+  buildGoogleAppsScriptManifestJson,
+  buildGoogleAppsScriptTemplate,
+} from './server/appsScriptTemplate.ts';
+import {
+  alignMarketNewsWithClock,
+  fetchIndiaBusinessMarketNews,
+} from './server/marketNewsService.ts';
 import {
   addSheetTradePlan,
   configureAppsScriptBridge,
   connectGoogleSheetsSession,
+  deleteSheetDateData,
   deleteSheetTradePlan,
   disconnectAppsScriptBridge,
   disconnectGoogleSheetsSession,
@@ -44,6 +52,7 @@ import {
   updateGoogleSheetsTokenInMemory,
   updateSheetTradePlanStatus,
 } from './server/googleSheetsStorage.ts';
+import { type MarketNewsResult } from './src/lib/marketNews.ts';
 import {
   getSessionCookieOptions,
   readSessionFromRequest,
@@ -245,8 +254,8 @@ function maybeRecord924Anchor(payload: OptionChainPayload) {
   const key = `${payload.symbol}:${clock.dateKey}`;
   if (anchor924Store.has(key)) return;
 
-  // Automatically lock the real live fetch right at 09:27 AM IST (09:27:00 - 09:27:59)
-  if (clock.hour === 9 && clock.minute === 27) {
+  // Automatically lock the real live fetch right at 09:25 AM IST (09:25:00 - 09:25:59)
+  if (clock.hour === 9 && clock.minute === 25) {
     const rec: Anchor924Record = {
       symbol: payload.symbol,
       istDate: clock.dateKey,
@@ -263,7 +272,7 @@ function maybeRecord924Anchor(payload: OptionChainPayload) {
       payload,
     });
     void record924AnchorToGoogleSheets(payload);
-    console.log(`[9:27 AM IST Anchor] Automatically locked ${payload.symbol} at ${clock.timeLabel}`);
+    console.log(`[9:25 AM IST Anchor] Automatically locked ${payload.symbol} at ${clock.timeLabel}`);
   }
 }
 
@@ -580,7 +589,50 @@ async function warmRealHistory() {
       chainCache.set('NIFTY:default', { data: live, fetchedAt: Date.now() });
       recordLiveHistoryPoint(live);
       maybeRecord924Anchor(live);
-      runServerPaperTradingTick(live, anchorMap.get('NIFTY') ?? null);
+      const histKey = `NIFTY:${live.expiryDate}`;
+      const histList = liveHistoryMap.get(histKey) ?? [];
+      const nowMs = Date.now();
+      const targetPrevMs = nowMs - 10 * 60_000;
+      let prevPoint: LiveHistoryPoint | null = null;
+      let bestPrevDiff = Infinity;
+      for (const h of histList) {
+        if (nowMs - h.capturedAtMs < 60_000 || h.strikes.length === 0) continue;
+        const diff = Math.abs(h.capturedAtMs - targetPrevMs);
+        if (diff < bestPrevDiff) {
+          bestPrevDiff = diff;
+          prevPoint = h;
+        }
+      }
+      const prevPayload: OptionChainPayload | null = prevPoint
+        ? {
+            symbol: prevPoint.symbol,
+            spotPrice: prevPoint.spotPrice,
+            spotChange: prevPoint.spotChange,
+            lotSize: prevPoint.lotSize,
+            expiryDate: prevPoint.expiryDate,
+            expiryDates: [prevPoint.expiryDate],
+            timestamp: prevPoint.timestamp,
+            source: prevPoint.source,
+            feedNote: 'Previous rolling snapshot',
+            strikes: prevPoint.strikes,
+          }
+        : null;
+      const historyCandidates = histList.map((h) => ({
+        capturedAtMs: h.capturedAtMs,
+        timestamp: h.timestamp,
+        symbol: h.symbol,
+        expiryDate: h.expiryDate,
+        spotPrice: h.spotPrice,
+        sourceLabel: 'Live Buffer' as const,
+        strikes: h.strikes,
+      }));
+      runServerPaperTradingTick(
+        live,
+        anchorMap.get('NIFTY') ?? null,
+        prevPayload,
+        historyCandidates,
+        cachedMarketNews
+      );
     }
     await runBackgroundGoogleSheetsAutoSaveTick(latestPayloadBySymbol, anchorMap);
     await flushPendingSyncQueueViaBridge();
@@ -605,6 +657,56 @@ function getServerGenAi(): GoogleGenAI | null {
     });
   }
   return cachedGenAi;
+}
+
+// --- Live India Business Market News Result (60s upstream fetch + instant 3s clock alignment) ---
+let cachedMarketNews: MarketNewsResult | null = null;
+let marketNewsInFlight: Promise<MarketNewsResult> | null = null;
+const NEWS_REFRESH_INTERVAL_MS = 60 * 1000;
+
+async function fetchLiveMarketNews(forceRefresh = false): Promise<MarketNewsResult> {
+  const clock = getIstClockDetails();
+  if (
+    !forceRefresh &&
+    cachedMarketNews &&
+    !cachedMarketNews.error &&
+    cachedMarketNews.dateKey === clock.dateKey &&
+    Date.now() - cachedMarketNews.updatedAtMs < NEWS_REFRESH_INTERVAL_MS
+  ) {
+    return alignMarketNewsWithClock(cachedMarketNews, clock);
+  }
+  if (marketNewsInFlight) return marketNewsInFlight;
+
+  marketNewsInFlight = (async (): Promise<MarketNewsResult> => {
+    try {
+      const result = await fetchIndiaBusinessMarketNews(clock);
+      if (!result.error) {
+        cachedMarketNews = result;
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        dateKey: clock.dateKey,
+        updatedAtIst: clock.timeLabel,
+        updatedAtMs: Date.now(),
+        serverTickIst: clock.timeLabel,
+        overallBias: cachedMarketNews?.overallBias ?? 'NEUTRAL',
+        riskLevel: cachedMarketNews?.riskLevel ?? 'LOW',
+        estimatedNiftyPoints: cachedMarketNews?.estimatedNiftyPoints ?? '—',
+        headline: 'Live India Business News fetch error',
+        niftyImpactSummary: msg,
+        upcomingEvents: cachedMarketNews?.upcomingEvents ?? [],
+        items: cachedMarketNews?.items ?? [],
+        sources: cachedMarketNews?.sources ?? [],
+        error: `Live News error: ${msg}`,
+      };
+    } finally {
+      marketNewsInFlight = null;
+    }
+  })();
+
+  return marketNewsInFlight;
 }
 
 const AI_BRAIN_RESPONSE_SCHEMA = {
@@ -1274,6 +1376,27 @@ async function startServer() {
   });
 
   app.all('/api/cron/tick', async (_req, res) => {
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const weekday = fmt.find((p) => p.type === 'weekday')?.value ?? '';
+    const hour = Number(fmt.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+    const minute = Number(fmt.find((p) => p.type === 'minute')?.value ?? '0');
+    const mins = hour * 60 + minute;
+    const istTimeLabel = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} IST`;
+    if (weekday === 'Sat' || weekday === 'Sun' || mins < 480 || mins > 960) {
+      return res.json({
+        ok: true,
+        skipped: true,
+        reason: 'Outside Mon–Fri 08:00–16:00 IST ping window',
+        istTime: istTimeLabel,
+      });
+    }
+
     await warmRealHistory();
     const t = getServerRunnerTelemetry();
     return res.json({
@@ -1320,7 +1443,7 @@ async function startServer() {
       istDate: clock.dateKey,
       capturedAtMs: Date.now(),
       capturedAtLabel: clock.timeLabel,
-      capturedType: clock.hour === 9 && clock.minute === 27 ? 'exact_927' : 'manual_lock',
+      capturedType: clock.hour === 9 && clock.minute === 25 ? 'exact_927' : 'manual_lock',
       payload: liveData,
     };
     anchor924Store.set(key, record);
@@ -1341,11 +1464,11 @@ async function startServer() {
         saveLog: true,
         saveChain: true,
         triggerType: 'AUTO_927',
-        tagPrefix: '[9:27 AM IST]',
+        tagPrefix: '[9:25 AM IST]',
         anchorPayload: liveData,
       });
     } catch (err) {
-      console.error('[Anchor 9:27] Google Sheet save failed:', err);
+      console.error('[Anchor 9:25] Google Sheet save failed:', err);
     }
 
     return res.json({
@@ -1443,14 +1566,18 @@ async function startServer() {
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
     const host = String(req.headers['x-forwarded-host'] || req.get('host') || '');
     const serverBaseUrl = host ? `${proto}://${host}` : '';
+    const bridgeSecret = getBridgeSecret();
     const appsScriptCode = buildGoogleAppsScriptTemplate({
-      bridgeSecret: getBridgeSecret(),
+      bridgeSecret,
       serverBaseUrl,
       spreadsheetId: cfg.spreadsheetId,
     });
+    const appsScriptManifestJson = buildGoogleAppsScriptManifestJson();
     return res.json({
       ...cfg,
+      bridgeSecret,
       appsScriptCode,
+      appsScriptManifestJson,
       serverBaseUrl,
     });
   });
@@ -1461,16 +1588,20 @@ async function startServer() {
       return res.status(401).json({ error: 'Session required.', needsAuth: true });
     }
     const rawUrl = String(req.body?.bridgeUrl || '').trim();
+    const rawSecret =
+      typeof req.body?.bridgeSecret === 'string' && req.body.bridgeSecret.trim()
+        ? req.body.bridgeSecret.trim()
+        : null;
     if (!rawUrl) {
       return res.status(400).json({ error: 'Please paste your Google Apps Script Web App URL.' });
     }
     try {
-      const cfg = await configureAppsScriptBridge(rawUrl);
+      const cfg = await configureAppsScriptBridge(rawUrl, rawSecret);
       return res.json({
         ok: true,
         bridge: cfg,
         sheetsStatus: getGoogleSheetsStatus(),
-        snapshots: listSheetSnapshots('NIFTY', 150),
+        snapshots: listSheetSnapshots('NIFTY', 250),
         plans: listSheetTradePlans(),
       });
     } catch (err) {
@@ -1832,6 +1963,47 @@ async function startServer() {
         needsAuth: statusCode === 401,
       });
     }
+  });
+
+  // Delete ONLY a single date's 5m Log + 5m Option Chain data (strictly preserves Trade_Journal & taken trades)
+  app.delete('/api/sheets/date-data/:dateKey', async (req, res) => {
+    const session = await resolveSheetsSession(req);
+    const bridgeReady = getBridgeConfigPublic().bridgeConnected;
+    const token = session?.token ?? null;
+    if (session?.isDirectOAuth && token) {
+      updateGoogleSheetsTokenInMemory(token);
+    }
+    let dateKey = String(req.params.dateKey || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) && dateKey) {
+      const parsed = new Date(dateKey);
+      if (!Number.isNaN(parsed.getTime())) {
+        dateKey = getIstClockDetails(parsed).dateKey;
+      }
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      return res.status(400).json({ error: 'Invalid dateKey format (expected YYYY-MM-DD).' });
+    }
+    try {
+      const result = await deleteSheetDateData(bridgeReady || token ? token : null, dateKey);
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      const statusCode = isAuthExpiredError(err) ? 401 : 502;
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'Failed deleting date data from Google Sheet.',
+        needsAuth: statusCode === 401,
+      });
+    }
+  });
+
+  // Live Market News Result (Gemini + Google Search Grounding)
+  app.get('/api/news-result', async (_req, res) => {
+    const result = await fetchLiveMarketNews(false);
+    return res.json(result);
+  });
+
+  app.post('/api/news-result/refresh', async (_req, res) => {
+    const result = await fetchLiveMarketNews(true);
+    return res.json(result);
   });
 
   // 5. Autonomous Gemini AI Trade Brain Supervision Route (Strict LIMIT orders only)

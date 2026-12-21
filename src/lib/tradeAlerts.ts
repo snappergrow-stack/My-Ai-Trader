@@ -10,17 +10,20 @@ export interface MarketAutoSaveWindowStatus {
 export const AUTO_SAVE_START_MIN = 8 * 60 + 50; // 08:50 IST
 export const AUTO_SAVE_END_MIN = 15 * 60 + 45; // 15:45 IST
 export const AUTO_SAVE_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes (Log)
-export const AUTO_CHAIN_SAVE_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes (Full Option Chain)
+export const AUTO_CHAIN_SAVE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes (Full Option Chain)
 
 export function getAutoSaveWindowStatusIst(now: Date = new Date()): MarketAutoSaveWindowStatus {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Kolkata',
+    weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
     hour12: false,
   }).formatToParts(now);
 
+  const weekday = parts.find((p) => p.type === 'weekday')?.value ?? 'Mon';
+  const isWeekday = weekday !== 'Sat' && weekday !== 'Sun';
   const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
   const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   const second = parts.find((p) => p.type === 'second')?.value ?? '00';
@@ -30,7 +33,7 @@ export function getAutoSaveWindowStatusIst(now: Date = new Date()): MarketAutoSa
   const mm = String(minute).padStart(2, '0');
 
   return {
-    active: minutesOfDay >= AUTO_SAVE_START_MIN && minutesOfDay <= AUTO_SAVE_END_MIN,
+    active: isWeekday && minutesOfDay >= AUTO_SAVE_START_MIN && minutesOfDay <= AUTO_SAVE_END_MIN,
     istTimeLabel: `${hh}:${mm}:${second} IST`,
     minutesOfDay,
   };

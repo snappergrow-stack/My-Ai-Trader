@@ -49,7 +49,7 @@ export type BuildupType =
 
 export type MarketDirection = 'Bullish' | 'Bearish' | 'Range-Bound' | 'Conflicted';
 
-export type LookbackMinutes = 5 | 10 | 15 | 30 | 45 | 60 | 120 | 180 | 240;
+export type LookbackMinutes = 5 | 10 | 15 | 20 | 30 | 45 | 60 | 120 | 180 | 240;
 
 export function formatLookbackShort(mins: LookbackMinutes): string {
   if (mins >= 60) {
@@ -445,12 +445,18 @@ function detectSideStrength(
   const secondOiRow = sortedByOi[1] ?? null;
   const maxOiVal = maxOiRow ? getOi(maxOiRow) : 0;
   const secondOiPct = maxOiVal > 0 && secondOiRow ? (getOi(secondOiRow) / maxOiVal) * 100 : 0;
+  const getOiPctAtStrike = (strike: number | null): number => {
+    if (strike === null || maxOiVal <= 0) return 0;
+    const row = rows.find((r) => r.strike === strike);
+    return row ? (getOi(row) / maxOiVal) * 100 : 0;
+  };
 
   const maxVolRow = sortedByVol[0];
   const secondVolRow = sortedByVol[1] ?? null;
   const maxVolVal = maxVolRow ? getVol(maxVolRow) : 0;
   const secondVolPct = maxVolVal > 0 && secondVolRow ? (getVol(secondVolRow) / maxVolVal) * 100 : 0;
 
+  // OI is always primary; Volume alone must NEVER trigger WTT/WTB without OI >= thresholdPct confirmation.
   let primaryRow = maxOiRow;
   let primaryStrike = maxOiRow?.strike ?? 0;
   let secondaryStrike: number | null = secondOiRow?.strike ?? null;
@@ -463,30 +469,58 @@ function detectSideStrength(
     secondaryStrike = secondVolRow?.strike ?? null;
     secondaryPct = secondVolPct;
     metricUsed = 'Volume';
-  } else if (basis === 'combined' && maxVolVal > 0) {
-    if (maxVolRow.strike !== maxOiRow.strike) {
+  } else if (basis === 'combined' && maxOiVal > 0) {
+    // Default Combined mode: check OI first. Only confirm a secondary Volume strike when OI at that strike is also >= thresholdPct.
+    if (secondOiRow && secondOiPct >= thresholdPct) {
       primaryRow = maxOiRow;
       primaryStrike = maxOiRow.strike;
-      secondaryStrike = maxVolRow.strike;
-      const volAtOiStrike = getVol(maxOiRow);
-      const oiAtVolStrike = getOi(maxVolRow);
-      const crossPct = Math.max(
-        maxOiVal > 0 ? (oiAtVolStrike / maxOiVal) * 100 : 0,
-        maxVolVal > 0 ? (volAtOiStrike / maxVolVal) * 100 : 0
-      );
-      secondaryPct = Math.max(76, Math.min(99.9, crossPct > 50 ? crossPct : 78.5));
-      metricUsed = 'Volume';
-    } else if (secondVolPct >= secondOiPct) {
-      primaryRow = maxVolRow;
-      primaryStrike = maxVolRow.strike;
-      secondaryStrike = secondVolRow?.strike ?? null;
-      secondaryPct = secondVolPct;
-      metricUsed = 'Volume';
+      secondaryStrike = secondOiRow.strike;
+      secondaryPct = secondOiPct;
+      metricUsed = 'OI';
+    } else if (maxVolVal > 0 && maxVolRow.strike !== maxOiRow.strike) {
+      const oiPctAtMaxVol = getOiPctAtStrike(maxVolRow.strike);
+      if (oiPctAtMaxVol >= thresholdPct) {
+        primaryRow = maxOiRow;
+        primaryStrike = maxOiRow.strike;
+        secondaryStrike = maxVolRow.strike;
+        secondaryPct = oiPctAtMaxVol;
+        metricUsed = 'OI';
+      }
+    } else if (
+      maxVolVal > 0 &&
+      secondVolRow &&
+      secondVolRow.strike !== maxOiRow.strike &&
+      secondVolPct >= thresholdPct
+    ) {
+      const oiPctAtSecondVol = getOiPctAtStrike(secondVolRow.strike);
+      if (oiPctAtSecondVol >= thresholdPct) {
+        primaryRow = maxOiRow;
+        primaryStrike = maxOiRow.strike;
+        secondaryStrike = secondVolRow.strike;
+        secondaryPct = oiPctAtSecondVol;
+        metricUsed = 'OI';
+      }
     }
+  } else if (basis === 'combined' && maxOiVal <= 0 && maxVolVal > 0) {
+    // Fallback only if OI data is completely absent
+    primaryRow = maxVolRow;
+    primaryStrike = maxVolRow.strike;
+    secondaryStrike = secondVolRow?.strike ?? null;
+    secondaryPct = secondVolPct;
+    metricUsed = 'Volume';
   }
 
+  // Gate WTT/WTB on OI confirmation: secondary strike's OI must be >= thresholdPct whenever OI data exists
+  const hasOiConfirmation =
+    maxOiVal <= 0 || getOiPctAtStrike(secondaryStrike) >= thresholdPct;
+
   let state: ShiftState = 'Strong';
-  if (secondaryStrike !== null && secondaryStrike !== primaryStrike && secondaryPct >= thresholdPct) {
+  if (
+    secondaryStrike !== null &&
+    secondaryStrike !== primaryStrike &&
+    secondaryPct >= thresholdPct &&
+    hasOiConfirmation
+  ) {
     state = secondaryStrike < primaryStrike ? 'WTT' : 'WTB';
   }
 
@@ -764,8 +798,8 @@ export function analyzeOptionChain(
     return round2(Math.max(2, entryLtp * 0.42));
   };
 
-  const levelSourceTag = using924Anchor ? '9:27 EOS' : 'EOS';
-  const levelSourceResTag = using924Anchor ? '9:27 EOR' : 'EOR';
+  const levelSourceTag = using924Anchor ? '9:25 EOS' : 'EOS';
+  const levelSourceResTag = using924Anchor ? '9:25 EOR' : 'EOR';
 
   if (scenario.eosAllowed) {
     const usesEod = scenario.number === 3 || scenario.number === 5;
@@ -1403,6 +1437,8 @@ export interface FinalTradeTierLevel {
   strike: number;
   triggerSpotPrice: number; // Exact 9:24 AM IST EOS or EOR price
   liveFallbackSpotPrice: number;
+  stopLossSpot?: number;
+  stopLossLabel?: string;
   distancePts: number;
   status: 'AT_ZONE' | 'APPROACHING' | 'WAITING';
   buyOptionSide: 'CE' | 'PE';
@@ -1433,6 +1469,7 @@ export interface FinalTradeDeskSetup {
   spotPrice: number;
   scenarioNumber: number;
   scenarioBias: string;
+  gapConditionLabel?: string;
   using924Data: boolean;
   anchorCapturedLabel: string | null;
   anchorSpot: number | null;
@@ -1446,13 +1483,33 @@ export interface FinalTradeDeskSetup {
 }
 
 /**
- * Exact 15-Minute Scenario Rules from the user's handwritten notebook photos,
- * anchored to the EOR & EOS prices from the 09:24 AM IST option chain fetch.
+ * Exact 15-Minute Scenario Rules anchored to the EOR & EOS prices from the 09:24/09:27 AM IST option chain fetch:
+ * - Scenario 1 Condition 1 (Gap >= 2 strikes): S Safe @ S EOS, Risky @ S+1 EOS (both SL S-1 EOS); R Safe @ R EOR, Risky @ R-1 EOR (both SL R+1 EOR).
+ * - Scenario 1 Condition 2 (Same strike S=R): S Safe @ S-1 EOS, Risky @ S EOS (both SL S-2 EOS); R Safe @ R+1 EOR, Risky @ R EOR (both SL R+2 EOR).
+ * - Scenario 1 Condition 3 (Adjacent strikes, gap = 1): Safe ONLY @ S EOS (SL S-1 EOS) & R EOR (SL R+1 EOR) — NO Risky middle trade.
+ * - Scenarios 2, 4, 6 (Bearish): Support NO TRADE; Resistance Safe @ R EOR, Risky @ R-1 EOR (guarded against bottom-catching <= S), Ultra Safe @ R+1 EOR (unified SL R+1 EOR).
+ * - Scenarios 3, 5, 7 (Bullish): Resistance NO TRADE; Support Safe @ S EOS, Risky @ S+1 EOS (guarded against top-chasing >= R), Ultra Safe @ S-1 EOS (unified SL S-1 EOS).
+ * - Scenarios 8 & 9 (Confusion): NO TRADE on both ends; wait for decisive break beyond middle strike / clear shift resolution.
  */
+export interface OfficialCoaDeskOverride {
+  scenarioNumber: number;
+  scenarioCode?: string;
+  scenarioBias: string;
+  supportState: ShiftState;
+  resistanceState: ShiftState;
+  supportSecondaryStrike?: number | null;
+  supportSecondaryPct?: number;
+  supportIsPostShiftResidue?: boolean;
+  resistanceSecondaryStrike?: number | null;
+  resistanceSecondaryPct?: number;
+  resistanceIsPostShiftResidue?: boolean;
+}
+
 export function buildFinalTradeDeskSetup(
   livePayload: OptionChainPayload,
   liveAnalysis: LtpAnalysisResult,
-  anchor924Data: Anchor924Data | null
+  anchor924Data: Anchor924Data | null,
+  officialOverride?: OfficialCoaDeskOverride | null
 ): FinalTradeDeskSetup {
   const step = INDEX_CONFIG[livePayload.symbol].strikeStep;
   const spot = livePayload.spotPrice;
@@ -1519,51 +1576,85 @@ export function buildFinalTradeDeskSetup(
     return 'WAITING';
   };
 
-  const scen = liveAnalysis.scenario.number;
-  const supState = liveAnalysis.support.state;
-  const resState = liveAnalysis.resistance.state;
+  const scen = officialOverride?.scenarioNumber ?? liveAnalysis.scenario.number;
+  const supState = officialOverride?.supportState ?? liveAnalysis.support.state;
+  const resState = officialOverride?.resistanceState ?? liveAnalysis.resistance.state;
+  const supSecStrike =
+    officialOverride?.supportSecondaryStrike !== undefined
+      ? officialOverride.supportSecondaryStrike
+      : liveAnalysis.support.secondaryStrike;
+  const supSecPct =
+    officialOverride?.supportSecondaryPct !== undefined
+      ? officialOverride.supportSecondaryPct
+      : liveAnalysis.support.secondaryPct;
+  const resSecStrike =
+    officialOverride?.resistanceSecondaryStrike !== undefined
+      ? officialOverride.resistanceSecondaryStrike
+      : liveAnalysis.resistance.secondaryStrike;
+  const resSecPct =
+    officialOverride?.resistanceSecondaryPct !== undefined
+      ? officialOverride.resistanceSecondaryPct
+      : liveAnalysis.resistance.secondaryPct;
+  const scenBiasLabel = officialOverride
+    ? `${officialOverride.scenarioBias}${officialOverride.scenarioCode ? ` · ${officialOverride.scenarioCode}` : ''}`
+    : liveAnalysis.scenario.bias;
 
-  // Recognize shifted strikes while applying the unified 9:27 AM calibrated offset
+  // Recognize shifted strikes using Official COA Result state while applying unified 9:25 AM calibrated offset
   let supBaseStrike = anchorSupportStrike;
-  let supNote = using924Data ? `9:27 Support (${anchorSupportStrike})` : `Live Support (${anchorSupportStrike})`;
+  let supNote = using924Data ? `9:25 Support (${anchorSupportStrike})` : `Live Support (${anchorSupportStrike})`;
   if (
     (scen === 5 || scen === 7) &&
-    liveAnalysis.support.secondaryStrike !== null &&
-    liveAnalysis.support.secondaryPct >= 75
+    !officialOverride?.supportIsPostShiftResidue &&
+    supSecStrike !== null &&
+    supSecPct >= 75
   ) {
-    supBaseStrike = liveAnalysis.support.secondaryStrike;
-    supNote = `Shifted Support (${supBaseStrike} WTB from ${liveAnalysis.support.primaryStrike} · 9:27 EOS)`;
+    supBaseStrike = supSecStrike;
+    supNote = `Shifted Support (${liveAnalysis.support.primaryStrike} ${supState} → ${supBaseStrike} · ${supSecPct.toFixed(1)}%)`;
+  } else if (officialOverride?.supportIsPostShiftResidue && supSecStrike !== null) {
+    supBaseStrike = liveAnalysis.support.primaryStrike;
+    supNote = `Shifted Support (${supSecStrike} → ${supBaseStrike} ${supState} · ${supSecPct.toFixed(1)}% fade)`;
   }
 
   let resBaseStrike = anchorResistanceStrike;
   let resNote = using924Data
-    ? `9:27 Resistance (${anchorResistanceStrike})`
+    ? `9:25 Resistance (${anchorResistanceStrike})`
     : `Live Resistance (${anchorResistanceStrike})`;
   if (
     (scen === 2 || scen === 6) &&
-    liveAnalysis.resistance.secondaryStrike !== null &&
-    liveAnalysis.resistance.secondaryPct >= 75
+    !officialOverride?.resistanceIsPostShiftResidue &&
+    resSecStrike !== null &&
+    resSecPct >= 75
   ) {
-    resBaseStrike = liveAnalysis.resistance.secondaryStrike;
-    resNote = `Shifted Resistance (${resBaseStrike} WTT from ${liveAnalysis.resistance.primaryStrike} · 9:27 EOR)`;
+    resBaseStrike = resSecStrike;
+    resNote = `Shifted Resistance (${liveAnalysis.resistance.primaryStrike} ${resState} → ${resBaseStrike} · ${resSecPct.toFixed(1)}%)`;
+  } else if (officialOverride?.resistanceIsPostShiftResidue && resSecStrike !== null) {
+    resBaseStrike = liveAnalysis.resistance.primaryStrike;
+    resNote = `Shifted Resistance (${resSecStrike} → ${resBaseStrike} ${resState} · ${resSecPct.toFixed(1)}% fade)`;
   }
   void anchorStrikes;
 
   const buildSupportTier = (
     tier: FinalTradeTierName,
     offset: number,
-    ruleText: string
+    ruleText: string,
+    slOffsetSteps?: number
   ): FinalTradeTierLevel => {
     const strikeK = supBaseStrike + offset;
     const { anchorPrice, livePrice } = get924EosForStrike(strikeK);
     const offsetLabel = offset === 0 ? 'Base EOS' : offset > 0 ? `+${offset}` : `${offset}`;
     const sellStrike = Math.max(strikeK, liveAnalysis.atmStrike);
+    const slStrike = slOffsetSteps !== undefined ? supBaseStrike + slOffsetSteps * step : undefined;
+    const slSpot = slStrike !== undefined ? get924EosForStrike(slStrike).anchorPrice : undefined;
+    const slLabel =
+      slStrike !== undefined ? `${slStrike} EOS (S${slOffsetSteps! < 0 ? slOffsetSteps : `+${slOffsetSteps}`})` : undefined;
     return {
       tier,
       offsetLabel,
       strike: strikeK,
       triggerSpotPrice: anchorPrice,
       liveFallbackSpotPrice: livePrice,
+      stopLossSpot: slSpot,
+      stopLossLabel: slLabel,
       distancePts: round2(Math.abs(spot - anchorPrice)),
       status: makeStatus(anchorPrice),
       buyOptionSide: 'CE',
@@ -1579,18 +1670,25 @@ export function buildFinalTradeDeskSetup(
   const buildResistanceTier = (
     tier: FinalTradeTierName,
     offset: number,
-    ruleText: string
+    ruleText: string,
+    slOffsetSteps?: number
   ): FinalTradeTierLevel => {
     const strikeK = resBaseStrike + offset;
     const { anchorPrice, livePrice } = get924EorForStrike(strikeK);
     const offsetLabel = offset === 0 ? 'Base EOR' : offset > 0 ? `+${offset}` : `${offset}`;
     const sellStrike = Math.min(strikeK, liveAnalysis.atmStrike);
+    const slStrike = slOffsetSteps !== undefined ? resBaseStrike + slOffsetSteps * step : undefined;
+    const slSpot = slStrike !== undefined ? get924EorForStrike(slStrike).anchorPrice : undefined;
+    const slLabel =
+      slStrike !== undefined ? `${slStrike} EOR (R${slOffsetSteps! < 0 ? slOffsetSteps : `+${slOffsetSteps}`})` : undefined;
     return {
       tier,
       offsetLabel,
       strike: strikeK,
       triggerSpotPrice: anchorPrice,
       liveFallbackSpotPrice: livePrice,
+      stopLossSpot: slSpot,
+      stopLossLabel: slLabel,
       distancePts: round2(Math.abs(spot - anchorPrice)),
       status: makeStatus(anchorPrice),
       buyOptionSide: 'PE',
@@ -1605,61 +1703,188 @@ export function buildFinalTradeDeskSetup(
 
   let supportPlan: FinalTradeSidePlan;
   let resistancePlan: FinalTradeSidePlan;
+  let gapConditionLabel: string | undefined;
 
   if (scen === 1) {
-    // 1st Scenario: Support Strong -> Safe/Risky, Previous (-step) -> Ultra Safe; Resistance Strong -> Safe/Risky, Next (+step) -> Ultra Safe
-    supportPlan = {
-      zoneName: 'Support (EOS)',
-      tradeDirection: 'Buy CE / Sell PE from Support',
-      allowed: true,
-      baseStrike: supBaseStrike,
-      baseStrikeSourceNote: supNote,
-      state: supState,
-      secondaryPct: liveAnalysis.support.secondaryPct,
-      secondaryStrike: liveAnalysis.support.secondaryStrike,
-      tiers: [
-        buildSupportTier(
-          'Safe / Risky',
-          0,
-          `Scenario 1: Support Strong (${supBaseStrike}) acts as Safe / Risky trade price.`
-        ),
-        buildSupportTier(
-          'Ultra Safe',
-          -step,
-          `Scenario 1: Previous strike (-${step}) below Support (${supBaseStrike - step}) is Ultra Safe.`
-        ),
-      ],
-    };
-    resistancePlan = {
-      zoneName: 'Resistance (EOR)',
-      tradeDirection: 'Buy PE / Sell CE from Resistance',
-      allowed: true,
-      baseStrike: resBaseStrike,
-      baseStrikeSourceNote: resNote,
-      state: resState,
-      secondaryPct: liveAnalysis.resistance.secondaryPct,
-      secondaryStrike: liveAnalysis.resistance.secondaryStrike,
-      tiers: [
-        buildResistanceTier(
-          'Safe / Risky',
-          0,
-          `Scenario 1: Resistance Strong (${resBaseStrike}) acts as Safe / Risky trade price.`
-        ),
-        buildResistanceTier(
-          'Ultra Safe',
-          step,
-          `Scenario 1: Next strike (+${step}) above Resistance (${resBaseStrike + step}) is Ultra Safe.`
-        ),
-      ],
-    };
+    const gapSteps = Math.round((resBaseStrike - supBaseStrike) / step);
+    if (gapSteps >= 2) {
+      // Condition 1: Gap >= 2 strikes (e.g., S=23400, R=23500, middle open)
+      gapConditionLabel = `S1 Condition 1 · Gap ${gapSteps} strikes`;
+      supportPlan = {
+        zoneName: 'Support (EOS)',
+        tradeDirection: 'Buy CE / Sell PE from Support',
+        allowed: true,
+        baseStrike: supBaseStrike,
+        baseStrikeSourceNote: supNote,
+        state: supState,
+        secondaryPct: liveAnalysis.support.secondaryPct,
+        secondaryStrike: liveAnalysis.support.secondaryStrike,
+        tiers: [
+          buildSupportTier(
+            'Safe',
+            0,
+            `S1 Cond 1: Safe CE @ ${supBaseStrike} EOS · Unified SL ${supBaseStrike - step} EOS (S-1).`,
+            -1
+          ),
+          buildSupportTier(
+            'Risky',
+            step,
+            `S1 Cond 1: Risky CE @ ${supBaseStrike + step} EOS (S+1) · Unified SL ${supBaseStrike - step} EOS (S-1).`,
+            -1
+          ),
+        ],
+      };
+      resistancePlan = {
+        zoneName: 'Resistance (EOR)',
+        tradeDirection: 'Buy PE / Sell CE from Resistance',
+        allowed: true,
+        baseStrike: resBaseStrike,
+        baseStrikeSourceNote: resNote,
+        state: resState,
+        secondaryPct: liveAnalysis.resistance.secondaryPct,
+        secondaryStrike: liveAnalysis.resistance.secondaryStrike,
+        tiers: [
+          buildResistanceTier(
+            'Safe',
+            0,
+            `S1 Cond 1: Safe PE @ ${resBaseStrike} EOR · Unified SL ${resBaseStrike + step} EOR (R+1).`,
+            1
+          ),
+          buildResistanceTier(
+            'Risky',
+            -step,
+            `S1 Cond 1: Risky PE @ ${resBaseStrike - step} EOR (R-1) · Unified SL ${resBaseStrike + step} EOR (R+1).`,
+            1
+          ),
+        ],
+      };
+    } else if (gapSteps === 0) {
+      // Condition 2: Same strike (S = R)
+      gapConditionLabel = `S1 Condition 2 · Same strike (S=R ${supBaseStrike})`;
+      supportPlan = {
+        zoneName: 'Support (EOS)',
+        tradeDirection: 'Buy CE / Sell PE from Support',
+        allowed: true,
+        baseStrike: supBaseStrike,
+        baseStrikeSourceNote: supNote,
+        state: supState,
+        secondaryPct: liveAnalysis.support.secondaryPct,
+        secondaryStrike: liveAnalysis.support.secondaryStrike,
+        tiers: [
+          buildSupportTier(
+            'Safe',
+            -step,
+            `S1 Cond 2 (S=R): Safe CE @ ${supBaseStrike - step} EOS (S-1) · Unified SL ${supBaseStrike - 2 * step} EOS (S-2).`,
+            -2
+          ),
+          buildSupportTier(
+            'Risky',
+            0,
+            `S1 Cond 2 (S=R): Risky CE @ ${supBaseStrike} EOS (check OI/Vol not shifting WTT/WTB) · Unified SL ${supBaseStrike - 2 * step} EOS (S-2).`,
+            -2
+          ),
+        ],
+      };
+      resistancePlan = {
+        zoneName: 'Resistance (EOR)',
+        tradeDirection: 'Buy PE / Sell CE from Resistance',
+        allowed: true,
+        baseStrike: resBaseStrike,
+        baseStrikeSourceNote: resNote,
+        state: resState,
+        secondaryPct: liveAnalysis.resistance.secondaryPct,
+        secondaryStrike: liveAnalysis.resistance.secondaryStrike,
+        tiers: [
+          buildResistanceTier(
+            'Safe',
+            step,
+            `S1 Cond 2 (S=R): Safe PE @ ${resBaseStrike + step} EOR (R+1) · Unified SL ${resBaseStrike + 2 * step} EOR (R+2).`,
+            2
+          ),
+          buildResistanceTier(
+            'Risky',
+            0,
+            `S1 Cond 2 (S=R): Risky PE @ ${resBaseStrike} EOR (check OI/Vol not shifting WTT/WTB) · Unified SL ${resBaseStrike + 2 * step} EOR (R+2).`,
+            2
+          ),
+        ],
+      };
+    } else {
+      // Condition 3: Adjacent strikes (gap = 1 step) — NO Risky middle trade!
+      gapConditionLabel = 'S1 Condition 3 · Adjacent (Safe Only, No Risky)';
+      supportPlan = {
+        zoneName: 'Support (EOS)',
+        tradeDirection: 'Buy CE / Sell PE (Safe Only)',
+        allowed: true,
+        baseStrike: supBaseStrike,
+        baseStrikeSourceNote: supNote,
+        state: supState,
+        secondaryPct: liveAnalysis.support.secondaryPct,
+        secondaryStrike: liveAnalysis.support.secondaryStrike,
+        tiers: [
+          buildSupportTier(
+            'Safe',
+            0,
+            `S1 Cond 3 (Adjacent): Safe ONLY CE @ ${supBaseStrike} EOS — no Risky middle trade · SL ${supBaseStrike - step} EOS (S-1).`,
+            -1
+          ),
+        ],
+      };
+      resistancePlan = {
+        zoneName: 'Resistance (EOR)',
+        tradeDirection: 'Buy PE / Sell CE (Safe Only)',
+        allowed: true,
+        baseStrike: resBaseStrike,
+        baseStrikeSourceNote: resNote,
+        state: resState,
+        secondaryPct: liveAnalysis.resistance.secondaryPct,
+        secondaryStrike: liveAnalysis.resistance.secondaryStrike,
+        tiers: [
+          buildResistanceTier(
+            'Safe',
+            0,
+            `S1 Cond 3 (Adjacent): Safe ONLY PE @ ${resBaseStrike} EOR — no Risky middle trade · SL ${resBaseStrike + step} EOR (R+1).`,
+            1
+          ),
+        ],
+      };
+    }
   } else if (scen === 2 || scen === 4 || scen === 6) {
-    // Scenarios 2, 4, 6: Support = No Trade; Resistance = -step Risky, Base Safe, +step Ultra Safe
+    // Scenarios 2, 4, 6 (Bearish): Support = STRICTLY NO TRADE; Resistance = Safe @ R, Ultra Safe @ R+1, Risky @ R-1 only if > Support (no bottom-catching)
     const reason =
       scen === 2
-        ? 'Scenario 2 rule: Support is Strong while Resistance is WTT ↑ — No Trade at Support.'
+        ? 'Scenario 2 rule: Support is Strong while Resistance is shifting down — No Trade at Support.'
         : scen === 4
-          ? 'Scenario 4 rule: Support is WTT ↑ (falling risk) — No Trade at Support.'
-          : 'Scenario 6 rule: Support is WTT ↑ while Resistance is WTT ↑ — No Trade at Support.';
+          ? 'Scenario 4 rule: Support is shifting down (falling risk) — No Trade at Support.'
+          : 'Scenario 6 rule: Both Support & Resistance shifting down — No Trade at Support (no bottom catching).';
+
+    const riskyResStrike = resBaseStrike - step;
+    const allowRiskyRes = riskyResStrike > supBaseStrike;
+    const resTiers: FinalTradeTierLevel[] = [];
+    if (allowRiskyRes) {
+      resTiers.push(
+        buildResistanceTier(
+          'Risky',
+          -step,
+          `Scenario ${scen}: Risky PE @ ${riskyResStrike} EOR (only if Spot did NOT touch Support ${supBaseStrike} first) · SL ${resBaseStrike + step} EOR (R+1).`,
+          1
+        )
+      );
+    }
+    resTiers.push(
+      buildResistanceTier(
+        'Safe',
+        0,
+        `Scenario ${scen}: Safe PE @ ${resBaseStrike} EOR · SL ${resBaseStrike + step} EOR (R+1). Avoid PE at/below Support ${supBaseStrike}.`,
+        1
+      ),
+      buildResistanceTier(
+        'Ultra Safe',
+        step,
+        `Scenario ${scen}: Ultra Safe PE @ ${resBaseStrike + step} EOR (R+1) · High-conviction bearish entry.`,
+        1
+      )
+    );
 
     supportPlan = {
       zoneName: 'Support (EOS)',
@@ -1678,63 +1903,63 @@ export function buildFinalTradeDeskSetup(
       tradeDirection: 'Buy PE / Sell CE from Resistance',
       allowed: true,
       baseStrike: resBaseStrike,
-      baseStrikeSourceNote: resNote,
+      baseStrikeSourceNote: allowRiskyRes
+        ? resNote
+        : `${resNote} · R-1 blocked (bottom-catch guard vs Support ${supBaseStrike})`,
       state: resState,
       secondaryPct: liveAnalysis.resistance.secondaryPct,
       secondaryStrike: liveAnalysis.resistance.secondaryStrike,
-      tiers: [
-        buildResistanceTier(
-          'Risky',
-          -step,
-          `Scenario ${scen}: Lower EOR (-${step} at ${resBaseStrike - step}) is Risky trade.`
-        ),
-        buildResistanceTier(
-          'Safe',
-          0,
-          `Scenario ${scen}: Active EOR (${resBaseStrike}) is Safe trade.`
-        ),
-        buildResistanceTier(
-          'Ultra Safe',
-          step,
-          `Scenario ${scen}: Upper EOR (+${step} at ${resBaseStrike + step}) is Ultra Safe trade.`
-        ),
-      ],
+      tiers: resTiers,
     };
   } else if (scen === 3 || scen === 5 || scen === 7) {
-    // Scenarios 3, 5, 7: Resistance = No Trade; Support = +step Risky, Base Safe, -step Ultra Safe
+    // Scenarios 3, 5, 7 (Bullish): Resistance = STRICTLY NO TRADE; Support = Safe @ S, Ultra Safe @ S-1, Risky @ S+1 only if < Resistance (no top-chasing)
     const reason =
       scen === 3
-        ? 'Scenario 3 rule: Resistance is WTB ↓ (bullish push) — No Trade at Resistance.'
+        ? 'Scenario 3 rule: Resistance is shifting up (bullish push) — No Trade at Resistance.'
         : scen === 5
-          ? 'Scenario 5 rule: Support is WTB ↓ and Resistance Strong — No Trade at Resistance.'
-          : 'Scenario 7 rule: Support WTB ↓ and Resistance WTB ↓ — No Trade at Resistance.';
+          ? 'Scenario 5 rule: Support is shifting up and Resistance Strong — No Trade at Resistance.'
+          : 'Scenario 7 rule: Both Support & Resistance shifting up — No Trade at Resistance (no top chasing).';
+
+    const riskySupStrike = supBaseStrike + step;
+    const allowRiskySup = riskySupStrike < resBaseStrike;
+    const supTiers: FinalTradeTierLevel[] = [];
+    if (allowRiskySup) {
+      supTiers.push(
+        buildSupportTier(
+          'Risky',
+          step,
+          `Scenario ${scen}: Risky CE @ ${riskySupStrike} EOS (only if Spot did NOT touch Resistance ${resBaseStrike} first) · SL ${supBaseStrike - step} EOS (S-1).`,
+          -1
+        )
+      );
+    }
+    supTiers.push(
+      buildSupportTier(
+        'Safe',
+        0,
+        `Scenario ${scen}: Safe CE @ ${supBaseStrike} EOS · SL ${supBaseStrike - step} EOS (S-1). Avoid CE at/above Resistance ${resBaseStrike}.`,
+        -1
+      ),
+      buildSupportTier(
+        'Ultra Safe',
+        -step,
+        `Scenario ${scen}: Ultra Safe CE @ ${supBaseStrike - step} EOS (S-1) · High-conviction bullish entry.`,
+        -1
+      )
+    );
 
     supportPlan = {
       zoneName: 'Support (EOS)',
       tradeDirection: 'Buy CE / Sell PE from Support',
       allowed: true,
       baseStrike: supBaseStrike,
-      baseStrikeSourceNote: supNote,
+      baseStrikeSourceNote: allowRiskySup
+        ? supNote
+        : `${supNote} · S+1 blocked (top-chase guard vs Resistance ${resBaseStrike})`,
       state: supState,
       secondaryPct: liveAnalysis.support.secondaryPct,
       secondaryStrike: liveAnalysis.support.secondaryStrike,
-      tiers: [
-        buildSupportTier(
-          'Risky',
-          step,
-          `Scenario ${scen}: Upper EOS (+${step} at ${supBaseStrike + step}) is Risky trade.`
-        ),
-        buildSupportTier(
-          'Safe',
-          0,
-          `Scenario ${scen}: Active EOS (${supBaseStrike}) is Safe trade.`
-        ),
-        buildSupportTier(
-          'Ultra Safe',
-          -step,
-          `Scenario ${scen}: Lower EOS (-${step} at ${supBaseStrike - step}) is Ultra Safe trade.`
-        ),
-      ],
+      tiers: supTiers,
     };
     resistancePlan = {
       zoneName: 'Resistance (EOR)',
@@ -1749,12 +1974,19 @@ export function buildFinalTradeDeskSetup(
       tiers: [],
     };
   } else {
-    // Scenarios 8 & 9: No Trade on both ends
+    // Scenarios 8 & 9: Opposing shifts / Confusion — No Trade on both ends
+    const midStrike =
+      Math.round((supBaseStrike + resBaseStrike) / 2 / step) * step;
+    const waitHint =
+      scen === 9
+        ? `Scenario 9 (Converging Pressure): NO TRADE — wait for decisive break below ${midStrike} EOS or above ${midStrike} EOR (confirmed by history).`
+        : `Scenario ${scen} rule: Opposing shifts on Support & Resistance — NO TRADE until shift resolves cleanly.`;
+
     supportPlan = {
       zoneName: 'Support (EOS)',
       tradeDirection: 'No Trade',
       allowed: false,
-      noTradeReason: `Scenario ${scen} rule: Opposing shifts on Support & Resistance — No Trade on Support.`,
+      noTradeReason: waitHint,
       baseStrike: supBaseStrike,
       baseStrikeSourceNote: supNote,
       state: supState,
@@ -1766,7 +1998,7 @@ export function buildFinalTradeDeskSetup(
       zoneName: 'Resistance (EOR)',
       tradeDirection: 'No Trade',
       allowed: false,
-      noTradeReason: `Scenario ${scen} rule: Opposing shifts on Support & Resistance — No Trade on Resistance.`,
+      noTradeReason: waitHint,
       baseStrike: resBaseStrike,
       baseStrikeSourceNote: resNote,
       state: resState,
@@ -1777,11 +2009,14 @@ export function buildFinalTradeDeskSetup(
   }
 
   const shiftParts: string[] = [];
+  if (gapConditionLabel) {
+    shiftParts.push(gapConditionLabel);
+  }
   if (supBaseStrike !== anchorSupportStrike) {
-    shiftParts.push(`Support shifted to ${supBaseStrike} (using 9:27 EOS of ${supBaseStrike})`);
+    shiftParts.push(`Support shifted to ${supBaseStrike} (using 9:25 EOS of ${supBaseStrike})`);
   }
   if (resBaseStrike !== anchorResistanceStrike) {
-    shiftParts.push(`Resistance shifted to ${resBaseStrike} (using 9:27 EOR of ${resBaseStrike})`);
+    shiftParts.push(`Resistance shifted to ${resBaseStrike} (using 9:25 EOR of ${resBaseStrike})`);
   }
 
   return {
@@ -1789,7 +2024,8 @@ export function buildFinalTradeDeskSetup(
     strikeStep: step,
     spotPrice: spot,
     scenarioNumber: scen,
-    scenarioBias: liveAnalysis.scenario.bias,
+    scenarioBias: scenBiasLabel,
+    gapConditionLabel,
     using924Data,
     anchorCapturedLabel: anchor924Data?.capturedAtLabel ?? null,
     anchorSpot: anchorBaseSummary?.spotPrice ?? null,
@@ -1801,8 +2037,8 @@ export function buildFinalTradeDeskSetup(
       shiftParts.length > 0
         ? shiftParts.join(' · ')
         : cal927
-          ? `Anchored on 9:27 AM IST (${cal927.atmStrike927} ATM · +${cal927.offsetPts927.toFixed(1)} offset)`
-          : 'Anchored directly on 9:27 AM IST Support & Resistance strikes',
+          ? `Anchored on 9:25 AM IST (${cal927.atmStrike927} ATM · +${cal927.offsetPts927.toFixed(1)} offset)`
+          : 'Anchored directly on 9:25 AM IST Support & Resistance strikes',
     supportPlan,
     resistancePlan,
   };

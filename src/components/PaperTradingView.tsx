@@ -224,6 +224,50 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
           </div>
         )}
 
+        {/* Saved Trade Reason, COA 1.0 / COA 2.0, History & News Conditions */}
+        {(pos.entryReason ||
+          pos.coa1Condition ||
+          pos.coa2Condition ||
+          pos.historyContext ||
+          pos.newsCondition) && (
+          <div className="pt-2.5 border-t border-slate-800/70 grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+            {pos.entryReason && (
+              <div className="bg-[#111722] border border-slate-800 rounded px-2.5 py-1.5 text-slate-300">
+                <span className="text-slate-500 mr-1">Reason:</span>
+                <span className="text-white font-medium">{pos.entryReason}</span>
+              </div>
+            )}
+            {pos.coa1Condition && (
+              <div className="bg-[#111722] border border-slate-800 rounded px-2.5 py-1.5 text-slate-300">
+                <span className="text-sky-400 font-semibold mr-1">COA 1.0:</span>
+                <span>{pos.coa1Condition}</span>
+              </div>
+            )}
+            {pos.coa2Condition && (
+              <div className="bg-[#111722] border border-slate-800 rounded px-2.5 py-1.5 text-slate-300">
+                <span className="text-emerald-400 font-semibold mr-1">COA 2.0:</span>
+                <span>{pos.coa2Condition}</span>
+              </div>
+            )}
+            {(pos.historyContext || pos.newsCondition) && (
+              <div className="bg-[#111722] border border-slate-800 rounded px-2.5 py-1.5 text-slate-300 space-y-0.5">
+                {pos.historyContext && (
+                  <div>
+                    <span className="text-amber-300 mr-1">History:</span>
+                    <span className="font-mono text-[10px]">{pos.historyContext}</span>
+                  </div>
+                )}
+                {pos.newsCondition && (
+                  <div>
+                    <span className="text-violet-300 mr-1">News:</span>
+                    <span>{pos.newsCondition}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Linked LIMIT Orders + AI / Watchdog Resolution Note */}
         {(pos.aiLastManagedNote || pos.closeReason || relatedOrders.length > 0) && (
           <div className="pt-2.5 border-t border-slate-800/70 flex flex-col gap-1.5 text-[11px]">

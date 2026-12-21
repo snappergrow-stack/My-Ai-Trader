@@ -14,9 +14,9 @@ import {
 } from '../lib/ltpEngine';
 import { OptionChainTable } from './OptionChainTable';
 
-export type OptionChainBackMinutes = 15 | 30;
+export type OptionChainBackMinutes = 10 | 20 | 30;
 
-const CHAIN_BACK_OPTIONS: OptionChainBackMinutes[] = [15, 30];
+const CHAIN_BACK_OPTIONS: OptionChainBackMinutes[] = [10, 20, 30];
 
 function formatSavedDropdownTime(ms: number): string {
   return new Date(ms).toLocaleTimeString('en-IN', {
@@ -37,7 +37,7 @@ function formatSavedDropdownDate(ms: number): string {
 }
 
 function getSavedTriggerLabel(snap: SavedSnapshotDoc): string {
-  if (snap.triggerType === 'AUTO_927' || snap.triggerType === 'AUTO_924') return '9:27';
+  if (snap.triggerType === 'AUTO_927' || snap.triggerType === 'AUTO_924') return '9:25';
   if (snap.triggerType === 'MANUAL') return 'Manual';
   return '15m';
 }
@@ -67,7 +67,7 @@ export const LiveAndPreviousOptionChain: React.FC<LiveAndPreviousOptionChainProp
   onGoLiveDesk,
   showLiveDeskButton = true,
 }) => {
-  const [backMinutes, setBackMinutes] = useState<OptionChainBackMinutes>(15);
+  const [backMinutes, setBackMinutes] = useState<OptionChainBackMinutes>(10);
   const [selectedSavedId, setSelectedSavedId] = useState<string | null>(null);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -204,27 +204,6 @@ export const LiveAndPreviousOptionChain: React.FC<LiveAndPreviousOptionChainProp
 
   return (
     <div className="space-y-5">
-      {/* Direct Top Action Strip Right Above Live Option Chain */}
-      <div className="bg-[#111722] border border-slate-800/90 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <span className="text-sm font-semibold text-white">NIFTY 50 Option Chain</span>
-          <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded">
-            Live + Previous
-          </span>
-        </div>
-
-        {showLiveDeskButton && (
-          <button
-            type="button"
-            onClick={onGoLiveDesk}
-            className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-md inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Activity className="w-3.5 h-3.5" />
-            Live Desk
-          </button>
-        )}
-      </div>
-
       {/* 1. Live Option Chain (Top) */}
       <OptionChainTable analysis={analysis} expiryDate={expiryDate} />
 
@@ -263,14 +242,14 @@ export const LiveAndPreviousOptionChain: React.FC<LiveAndPreviousOptionChainProp
                 </span>
               ) : (
                 <span>
-                  Collecting real 15m saved option chains ({savedChainList.length} sheet times saved)
+                  Collecting real 10m saved option chains ({savedChainList.length} sheet times saved)
                 </span>
               )}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Only 15 Min & 30 Min Quick Back Buttons */}
+            {/* 10 Min, 20 Min & 30 Min Quick Back Buttons */}
             <div className="flex items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-md">
               {CHAIN_BACK_OPTIONS.map((mins) => {
                 const active = !selectedSavedSnapshot && backMinutes === mins;
@@ -332,7 +311,7 @@ export const LiveAndPreviousOptionChain: React.FC<LiveAndPreviousOptionChainProp
 
                   {savedChainList.length === 0 ? (
                     <div className="px-3 py-5 text-center text-xs text-slate-400">
-                      Abhi koi Option Chain Google Sheet mein save nahi hui hai. Auto-save (15m / 9:27) ke baad yahan time list dikhegi.
+                      Abhi koi Option Chain Google Sheet mein save nahi hui hai. Auto-save (10m / 9:25) ke baad yahan time list dikhegi.
                     </div>
                   ) : (
                     <div className="max-h-64 overflow-y-auto divide-y divide-slate-800/70">
@@ -388,7 +367,7 @@ export const LiveAndPreviousOptionChain: React.FC<LiveAndPreviousOptionChainProp
           />
         ) : (
           <div className="bg-[#111722] border border-slate-800 rounded-lg p-8 text-center text-xs text-slate-400">
-            No saved option chain available yet for {formatLookbackLong(backMinutes)} back. Live snapshots &amp; Google Sheet 15m captures will appear here automatically.
+            No saved option chain available yet for {formatLookbackLong(backMinutes)} back. Live snapshots &amp; Google Sheet 10m captures will appear here automatically.
           </div>
         )}
       </section>

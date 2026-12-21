@@ -10,9 +10,11 @@ import {
   Lock,
   LogOut,
   Menu,
+  Moon,
   Play,
   RefreshCw,
   ShieldCheck,
+  Sun,
   Table2,
   Volume2,
   VolumeX,
@@ -23,6 +25,7 @@ import { AiTradeBrainView } from './components/AiTradeBrainView';
 import { AppSidebar, type SidebarNavTab } from './components/AppSidebar';
 import { CloudServerView } from './components/CloudServerView';
 import { CoaMatrix } from './components/CoaMatrix';
+import { CoaResultView } from './components/CoaResultView';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { EorEos927View } from './components/EorEos927View';
 import { FinalTradeDeskView, type IndiaVixQuote } from './components/FinalTradeDeskView';
@@ -31,14 +34,27 @@ import { LiveAndPreviousOptionChain } from './components/LiveAndPreviousOptionCh
 import { MarketRukhPanel } from './components/MarketRukhPanel';
 import { NiftyLiveChart } from './components/NiftyLiveChart';
 import { PaperTradingView } from './components/PaperTradingView';
+import { NewsResultView } from './components/NewsResultView';
 import { SavedChainLogTable } from './components/SavedChainLogTable';
 import { TradeJournalView } from './components/TradeJournalView';
 import { type AiBrainResponse } from './lib/aiTradeBrain';
+import {
+  evaluateCoaAlignment,
+  type ShiftMemorySide,
+  type TouchGateOverride,
+} from './lib/coaAlignmentEngine';
+import {
+  evaluateNewsTradeGate,
+  formatNewsShortTag,
+  type MarketNewsResult,
+} from './lib/marketNews';
+import { predictMarketOpen } from './lib/marketOpenPredictor';
 import { clearAccessToken, getAccessToken, googleSignIn, initAuth, logout } from './lib/firebase';
 import {
   checkServerSession,
   clearServerSession,
   connectGoogleSheets,
+  deleteSheetsDateData,
   deleteSheetsTradePlan,
   disconnectGoogleSheets,
   establishServerSession,
@@ -92,6 +108,7 @@ import {
   evaluatePaperTradingTick,
   loadPaperBookState,
   savePaperBookState,
+  type CoaAutoTradeGate,
   type PaperBookState,
 } from './lib/paperTrading';
 
@@ -142,32 +159,83 @@ function ShiftInline({
   state,
   pct,
   targetStrike,
+  shiftMemory,
 }: {
   state: ShiftState;
   pct: number;
   targetStrike?: number | null;
+  shiftMemory?: ShiftMemorySide;
 }) {
   if (state === 'Strong') {
     return <span className="text-slate-200 font-medium">Strong</span>;
   }
+  const isBull = state === 'WTT';
+  const isResidue = Boolean(shiftMemory?.isPostShiftResidue && shiftMemory.originStrike !== null);
+  const strikeShown = isResidue ? shiftMemory!.originStrike : targetStrike;
+  const pctShown = isResidue ? shiftMemory!.liveSecondaryPct : pct;
   return (
-    <span className="inline-flex items-center gap-0.5 text-amber-400 font-medium font-mono tabular-nums">
-      {state === 'WTT' ? <ArrowUp className="w-3.5 h-3.5" /> : <ArrowDown className="w-3.5 h-3.5" />}
+    <span
+      className={`inline-flex items-center gap-0.5 font-medium font-mono tabular-nums ${
+        isBull ? 'text-emerald-300' : 'text-rose-300'
+      }`}
+      title={shiftMemory?.noteHindi || undefined}
+    >
+      {isBull ? <ArrowUp className="w-3.5 h-3.5" /> : <ArrowDown className="w-3.5 h-3.5" />}
       {state}
-      {targetStrike ? ` to ${targetStrike}` : ''} ({pct.toFixed(1)}%)
+      {strikeShown ? (isResidue ? ` ← ${strikeShown}` : ` → ${strikeShown}`) : ''} ({pctShown.toFixed(1)}%
+      {isResidue ? ' fade' : ''})
+    </span>
+  );
+}
+
+function LiveCountdownPill() {
+  const [sec, setSec] = useState(3);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      setSec((prev) => (prev <= 1 ? 3 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <span
+      title="3-second live NSE feed polling is permanently enabled"
+      className="px-3 py-1.5 text-xs font-medium rounded-md border inline-flex items-center gap-1.5 whitespace-nowrap select-none bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+    >
+      <Play className="w-3.5 h-3.5" />
+      <span className="font-mono tabular-nums">Live 3s ({sec}s)</span>
     </span>
   );
 }
 
 export default function App() {
   const SHOW_COA_10_RULES = false;
+  const [themeMode, setThemeMode] = useState<'night' | 'day'>(() => {
+    try {
+      return window.localStorage.getItem('nifty_theme_mode_v1') === 'day' ? 'day' : 'night';
+    } catch {
+      return 'night';
+    }
+  });
+  useEffect(() => {
+    document.documentElement.dataset.theme = themeMode;
+    try {
+      window.localStorage.setItem('nifty_theme_mode_v1', themeMode);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [themeMode]);
+  const toggleThemeMode = useCallback(() => {
+    setThemeMode((prev) => (prev === 'night' ? 'day' : 'night'));
+  }, []);
+
   const [activeTab, setActiveTab] = useState<NavTab>('live');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [symbol, setSymbol] = useState<IndexSymbol>('NIFTY');
   const [selectedExpiry, setSelectedExpiry] = useState<string>('');
   const [basis, setBasis] = useState<AnalysisBasis>('combined');
   const [lookbackMinutes, setLookbackMinutes] = useState<LookbackMinutes>(5);
-  const [countdown, setCountdown] = useState(3);
+  const [coaTouchOverride, setCoaTouchOverride] = useState<TouchGateOverride>('AUTO');
   const [manualEsrValue, setManualEsrValue] = useState<number | null>(() => {
     try {
       const raw = window.localStorage.getItem(`nifty_esr_manual_v1_${getTodayIstDateKey()}`);
@@ -212,12 +280,17 @@ export default function App() {
   const [chainError, setChainError] = useState<string | null>(null);
   const [inspectedRuleNum, setInspectedRuleNum] = useState<number | undefined>(undefined);
 
-  // Previous tick LTP map for real-time 3s delta fallback
+  // Previous tick LTP map & request throttle refs for lag-free 3s polling
   const prevStrikesRef = useRef<Map<number, { ceLtp: number; peLtp: number }>>(new Map());
+  const inFlightChainRef = useRef<boolean>(false);
+  const lastHistoryFetchRef = useRef<number>(0);
+  const lastAnchorFetchRef = useRef<number>(0);
+  const lastVixFetchRef = useRef<number>(0);
+  const anchorLockedTodayRef = useRef<boolean>(false);
   const inFlightSnapshotSaveRef = useRef<boolean>(false);
   const alertCooldownRef = useRef<Map<string, number>>(new Map());
 
-  // 9:27 AM IST Anchor & India VIX state
+  // 9:25 AM IST silent internal anchor & India VIX state
   const [serverAnchor924, setServerAnchor924] = useState<Anchor924Data | null>(null);
   const [anchorIstDate, setAnchorIstDate] = useState<string>(() => getTodayIstDateKey());
   const [use924Anchor, setUse924Anchor] = useState<boolean>(true);
@@ -592,9 +665,11 @@ export default function App() {
     showToast('Signed out');
   };
 
-  // Fetch live NSE Option Chain & rolling 45-min real history from server.ts
+  // Fetch live NSE Option Chain & throttled secondary endpoints (zero overlapping request pile-up)
   const fetchLiveChain = useCallback(
-    async (targetSymbol: IndexSymbol, targetExpiry?: string) => {
+    async (targetSymbol: IndexSymbol, targetExpiry?: string, manual = false) => {
+      if (inFlightChainRef.current && !manual) return;
+      inFlightChainRef.current = true;
       try {
         const params = new URLSearchParams({ symbol: targetSymbol });
         if (targetExpiry) params.set('expiry', targetExpiry);
@@ -618,76 +693,98 @@ export default function App() {
           return data;
         });
         setChainError(null);
-        setCountdown(3);
 
-        // Sync server rolling real-NSE history for 5m / 15m / 30m / 45m / 1h / 2h / 3h Market Rukh comparison
-        const histParams = new URLSearchParams({
-          symbol: data.symbol,
-          expiry: data.expiryDate,
-        });
-        fetch(`/api/nse/history?${histParams.toString()}`)
-          .then((r) => (r.ok ? r.json() : null))
-          .then((hData) => {
-            if (hData && Array.isArray(hData.points)) {
-              const pts: HistorySnapshotCandidate[] = hData.points.map((p: Record<string, unknown>) => ({
-                capturedAtMs: Number(p.capturedAtMs) || 0,
-                timestamp: String(p.timestamp || ''),
-                symbol: data.symbol,
-                expiryDate: String(p.expiryDate || data.expiryDate),
-                spotPrice: Number(p.spotPrice) || 0,
-                sourceLabel: 'Live Buffer' as const,
-                strikes: Array.isArray(p.strikes) ? p.strikes : [],
-              }));
-              setServerHistory(pts);
-            }
-          })
-          .catch(() => {
-            // Non-blocking; history retries on next 3s poll
-          });
+        const nowMs = Date.now();
 
-        // Sync 9:27 AM IST anchor status for this symbol
-        fetch(`/api/nse/anchor-927?symbol=${data.symbol}`)
-          .then((r) => (r.ok ? r.json() : null))
-          .then((aData) => {
-            if (!aData) return;
-            if (typeof aData.istDate === 'string') setAnchorIstDate(aData.istDate);
-            if (aData.anchor && aData.anchor.payload) {
-              setServerAnchor924({
-                capturedAtLabel: String(aData.anchor.capturedAtLabel || '09:27:00 IST'),
-                capturedType:
-                  aData.anchor.capturedType === 'exact_927'
-                    ? 'exact_927'
-                    : aData.anchor.capturedType === 'exact_924'
-                      ? 'exact_924'
-                      : 'manual_lock',
-                payload: aData.anchor.payload as OptionChainPayload,
-              });
-            } else {
-              setServerAnchor924(null);
-            }
-          })
-          .catch(() => {
-            // Non-blocking
+        // Sync server rolling real-NSE history at most every 10s (saves CPU + bandwidth)
+        if (manual || nowMs - lastHistoryFetchRef.current >= 10_000) {
+          lastHistoryFetchRef.current = nowMs;
+          const histParams = new URLSearchParams({
+            symbol: data.symbol,
+            expiry: data.expiryDate,
           });
+          fetch(`/api/nse/history?${histParams.toString()}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((hData) => {
+              if (hData && Array.isArray(hData.points)) {
+                const pts: HistorySnapshotCandidate[] = hData.points.map(
+                  (p: Record<string, unknown>) => ({
+                    capturedAtMs: Number(p.capturedAtMs) || 0,
+                    timestamp: String(p.timestamp || ''),
+                    symbol: data.symbol,
+                    expiryDate: String(p.expiryDate || data.expiryDate),
+                    spotPrice: Number(p.spotPrice) || 0,
+                    sourceLabel: 'Live Buffer' as const,
+                    strikes: Array.isArray(p.strikes) ? p.strikes : [],
+                  })
+                );
+                setServerHistory(pts);
+              }
+            })
+            .catch(() => {
+              // Non-blocking
+            });
+        }
 
-        // Sync live India VIX
-        fetch('/api/nse/vix')
-          .then((r) => (r.ok ? r.json() : null))
-          .then((vData) => {
-            if (vData && typeof vData.value === 'number' && vData.value > 0) {
-              setIndiaVix({
-                value: vData.value,
-                change: Number(vData.change) || 0,
-                changePct: Number(vData.changePct) || 0,
-              });
-            }
-          })
-          .catch(() => {
-            // Non-blocking
-          });
+        // Sync silent 9:25 AM IST anchor status at most every 30s (stop once locked for today)
+        if (
+          manual ||
+          (!anchorLockedTodayRef.current && nowMs - lastAnchorFetchRef.current >= 30_000)
+        ) {
+          lastAnchorFetchRef.current = nowMs;
+          fetch(`/api/nse/anchor-927?symbol=${data.symbol}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((aData) => {
+              if (!aData) return;
+              if (typeof aData.istDate === 'string') setAnchorIstDate(aData.istDate);
+              if (aData.anchor && aData.anchor.payload) {
+                anchorLockedTodayRef.current = true;
+                setServerAnchor924({
+                  capturedAtLabel: String(aData.anchor.capturedAtLabel || '09:25:00 IST'),
+                  capturedType:
+                    aData.anchor.capturedType === 'exact_927'
+                      ? 'exact_927'
+                      : aData.anchor.capturedType === 'exact_924'
+                        ? 'exact_924'
+                        : 'manual_lock',
+                  payload: aData.anchor.payload as OptionChainPayload,
+                });
+              } else {
+                anchorLockedTodayRef.current = false;
+                setServerAnchor924(null);
+              }
+            })
+            .catch(() => {
+              // Non-blocking
+            });
+        }
+
+        // Sync live India VIX at most every 15s
+        if (manual || nowMs - lastVixFetchRef.current >= 15_000) {
+          lastVixFetchRef.current = nowMs;
+          fetch('/api/nse/vix')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((vData) => {
+              if (vData && typeof vData.value === 'number' && vData.value > 0) {
+                setIndiaVix((prev) =>
+                  prev && prev.value === vData.value && prev.change === (Number(vData.change) || 0)
+                    ? prev
+                    : {
+                        value: vData.value,
+                        change: Number(vData.change) || 0,
+                        changePct: Number(vData.changePct) || 0,
+                      }
+                );
+              }
+            })
+            .catch(() => {
+              // Non-blocking
+            });
+        }
       } catch (err) {
         setChainError(err instanceof Error ? err.message : 'Unable to fetch live NSE option chain.');
       } finally {
+        inFlightChainRef.current = false;
         setLoadingChain(false);
       }
     },
@@ -698,21 +795,21 @@ export default function App() {
   useEffect(() => {
     setLoadingChain(true);
     setServerAnchor924(null);
-    fetchLiveChain(symbol, selectedExpiry || undefined);
+    anchorLockedTodayRef.current = false;
+    lastHistoryFetchRef.current = 0;
+    lastAnchorFetchRef.current = 0;
+    lastVixFetchRef.current = 0;
+    fetchLiveChain(symbol, selectedExpiry || undefined, true);
   }, [symbol, selectedExpiry, fetchLiveChain]);
 
-  // Strict 3-second live polling (always ON) + 1-second countdown display
+  // Strict 3-second live polling (always ON, zero 1s root re-renders)
   useEffect(() => {
-    const tickTimer = window.setInterval(() => {
-      setCountdown((prev) => (prev <= 1 ? 3 : prev - 1));
-    }, 1000);
-
     const pollTimer = window.setInterval(() => {
-      fetchLiveChain(symbol, selectedExpiry || undefined);
+      if (document.hidden) return;
+      void fetchLiveChain(symbol, selectedExpiry || undefined);
     }, 3000);
 
     return () => {
-      window.clearInterval(tickTimer);
       window.clearInterval(pollTimer);
     };
   }, [symbol, selectedExpiry, fetchLiveChain]);
@@ -728,6 +825,7 @@ export default function App() {
         s.strikes.length > 0 &&
         (s.triggerType === 'AUTO_927' ||
           s.triggerType === 'AUTO_924' ||
+          s.recommendedAction.startsWith('[9:25 AM IST]') ||
           s.recommendedAction.startsWith('[9:27 AM IST]') ||
           s.recommendedAction.startsWith('[9:24 AM IST]')) &&
         formatIstDateKey(s.capturedAtMs) === anchorIstDate
@@ -772,11 +870,7 @@ export default function App() {
     );
   }, [chain, basis, effectiveAnchor924, use924Anchor, manualEsrValue]);
 
-  // Compute Final Trade Desk 15-Minute Risky / Safe / Ultra Safe rules anchored strictly to 9:27 AM IST EOR & EOS
-  const finalTradeSetup = useMemo(() => {
-    if (!chain || !analysis) return null;
-    return buildFinalTradeDeskSetup(chain, analysis, effectiveAnchor924);
-  }, [chain, analysis, effectiveAnchor924]);
+  // finalTradeSetup is computed right below coaAlignmentResult so it strictly follows COA Result truth.
 
   // Persist manual ESR VALUE for today's IST session
   useEffect(() => {
@@ -798,62 +892,58 @@ export default function App() {
   }, [paperBook]);
 
   const prevSpotBySymbolRef = useRef<Partial<Record<IndexSymbol, number>>>({});
+  const inFlightNewsRef = useRef<boolean>(false);
+  const [marketNews, setMarketNews] = useState<MarketNewsResult | null>(null);
+  const [loadingNews, setLoadingNews] = useState(false);
+  const [newsError, setNewsError] = useState<string | null>(null);
+  const marketNewsRef = useRef<MarketNewsResult | null>(null);
+  marketNewsRef.current = marketNews;
 
-  // Live 3-second Paper Trading + AI LIMIT Order Watchdog tick
-  useEffect(() => {
-    if (!chain || !finalTradeSetup) return;
-    const prevSpot = prevSpotBySymbolRef.current[chain.symbol];
-    prevSpotBySymbolRef.current[chain.symbol] = chain.spotPrice;
-
-    setPaperBook((prevBook) => {
-      const { nextBook, events, needsAiConsultation } = evaluatePaperTradingTick(
-        prevBook,
-        finalTradeSetup,
-        chain,
-        effectiveAnchor924,
-        prevSpot,
-        manualEsrValue
-      );
-      if (needsAiConsultation) {
-        aiReviewPendingTriggerRef.current = true;
-      }
-      if (events.length > 0) {
-        const msg = events[0];
-        if (lastPaperEventToastRef.current !== msg) {
-          lastPaperEventToastRef.current = msg;
-          window.setTimeout(() => showToast(msg), 0);
+  const fetchMarketNewsClient = useCallback(async (forceRefresh = false, silent = false) => {
+    if (inFlightNewsRef.current && !forceRefresh) return;
+    inFlightNewsRef.current = true;
+    if (!silent) setLoadingNews(true);
+    try {
+      const res = await fetch(forceRefresh ? '/api/news-result/refresh' : '/api/news-result', {
+        method: forceRefresh ? 'POST' : 'GET',
+      });
+      const json = (await res.json()) as MarketNewsResult;
+      setMarketNews((prev) => {
+        if (
+          prev &&
+          prev.updatedAtMs === json.updatedAtMs &&
+          prev.overallBias === json.overallBias &&
+          prev.riskLevel === json.riskLevel &&
+          prev.intradayEventAlert === json.intradayEventAlert &&
+          prev.serverTickIst === json.serverTickIst &&
+          prev.error === json.error
+        ) {
+          return prev;
         }
+        return json;
+      });
+      setNewsError(json.error || null);
+    } catch (err) {
+      if (!silent) {
+        setNewsError(err instanceof Error ? err.message : 'Failed loading market news');
       }
-      return nextBook;
-    });
-  }, [chain, finalTradeSetup, effectiveAnchor924, showToast]);
+    } finally {
+      inFlightNewsRef.current = false;
+      if (!silent) setLoadingNews(false);
+    }
+  }, []);
 
-  const paperCandidates = useMemo(() => {
-    if (!chain || !finalTradeSetup) return [];
-    return buildPaperTradeCandidates(finalTradeSetup, chain, effectiveAnchor924, paperBook);
-  }, [chain, finalTradeSetup, effectiveAnchor924, paperBook]);
+  // Auto-sync News Result every 3 seconds (silent background clock alignment + 60s upstream feed refresh)
+  useEffect(() => {
+    void fetchMarketNewsClient(false, false);
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      void fetchMarketNewsClient(false, true);
+    }, 3_000);
+    return () => window.clearInterval(id);
+  }, [fetchMarketNewsClient]);
 
-  const paperOpenCount = useMemo(
-    () => paperBook.positions.filter((p) => p.status === 'OPEN').length,
-    [paperBook.positions]
-  );
-
-  const pendingLimitCount = useMemo(
-    () => paperBook.pendingOrders.filter((o) => o.status === 'PENDING_LIMIT').length,
-    [paperBook.pendingOrders]
-  );
-
-  const recoveredOrdersCount = useMemo(
-    () =>
-      paperBook.orderHistory.filter(
-        (o) => o.status === 'DELETED_REPLACED' || o.status === 'CANCELLED_INVALID'
-      ).length,
-    [paperBook.orderHistory]
-  );
-
-
-
-  // Merge server 3.5-hour rolling history + saved Google Sheet 15m option chains for 5m..3h Market Rukh comparison
+  // Merge server 3.5-hour rolling history + saved Google Sheet 10m option chains ONCE
   const mergedHistoryCandidates = useMemo<HistorySnapshotCandidate[]>(() => {
     if (!chain) return [];
     const sheetCandidates: HistorySnapshotCandidate[] = snapshots
@@ -891,6 +981,207 @@ export default function App() {
     );
     return compareMarketRukh(snapshot, chain, analysis, lookbackMinutes, isExactWindow, basis);
   }, [chain, analysis, mergedHistoryCandidates, lookbackMinutes, basis]);
+
+  // 4-layer COA 1.0 x COA 2.0 alignment computed ONCE and reused by Paper Trading + UI (50% less CPU)
+  const coaAlignmentResult = useMemo(() => {
+    if (!chain || !analysis) return null;
+    return evaluateCoaAlignment({
+      chain,
+      analysis,
+      historyCandidates: mergedHistoryCandidates,
+      basis,
+      anchor924: effectiveAnchor924,
+      manualEsrValue,
+      touchOverride: coaTouchOverride,
+    });
+  }, [
+    chain,
+    analysis,
+    mergedHistoryCandidates,
+    basis,
+    effectiveAnchor924,
+    manualEsrValue,
+    coaTouchOverride,
+  ]);
+
+  // Build Final Trade Desk strictly from COA Result scenario & Support/Resistance WTT/WTB truth
+  const finalTradeSetup = useMemo(() => {
+    if (!chain || !analysis) return null;
+    const officialOverride = coaAlignmentResult
+      ? {
+          scenarioNumber: coaAlignmentResult.officialScenario.number,
+          scenarioCode: coaAlignmentResult.officialScenario.code,
+          scenarioBias: coaAlignmentResult.officialScenario.structureBias,
+          supportState: coaAlignmentResult.officialSupportState,
+          resistanceState: coaAlignmentResult.officialResistanceState,
+          supportSecondaryStrike:
+            coaAlignmentResult.shiftMemory?.support?.isPostShiftResidue
+              ? coaAlignmentResult.shiftMemory.support.originStrike
+              : analysis.support.secondaryStrike,
+          supportSecondaryPct:
+            coaAlignmentResult.shiftMemory?.support?.isPostShiftResidue
+              ? coaAlignmentResult.shiftMemory.support.liveSecondaryPct
+              : analysis.support.secondaryPct,
+          supportIsPostShiftResidue: Boolean(
+            coaAlignmentResult.shiftMemory?.support?.isPostShiftResidue
+          ),
+          resistanceSecondaryStrike:
+            coaAlignmentResult.shiftMemory?.resistance?.isPostShiftResidue
+              ? coaAlignmentResult.shiftMemory.resistance.originStrike
+              : analysis.resistance.secondaryStrike,
+          resistanceSecondaryPct:
+            coaAlignmentResult.shiftMemory?.resistance?.isPostShiftResidue
+              ? coaAlignmentResult.shiftMemory.resistance.liveSecondaryPct
+              : analysis.resistance.secondaryPct,
+          resistanceIsPostShiftResidue: Boolean(
+            coaAlignmentResult.shiftMemory?.resistance?.isPostShiftResidue
+          ),
+        }
+      : null;
+    return buildFinalTradeDeskSetup(chain, analysis, effectiveAnchor924, officialOverride);
+  }, [chain, analysis, effectiveAnchor924, coaAlignmentResult]);
+
+  // Show Market Open Est. strictly before 09:20 IST and from 15:10 IST onwards (plus weekends)
+  const [showMarketOpenEst, setShowMarketOpenEst] = useState<boolean>(() => {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const wd = parts.find((p) => p.type === 'weekday')?.value ?? '';
+    if (wd === 'Sat' || wd === 'Sun') return true;
+    const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+    const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    const mins = hh * 60 + mm;
+    return mins < 9 * 60 + 20 || mins >= 15 * 60 + 10;
+  });
+
+  useEffect(() => {
+    const check = () => {
+      if (document.hidden) return;
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date());
+      const wd = parts.find((p) => p.type === 'weekday')?.value ?? '';
+      const visible =
+        wd === 'Sat' ||
+        wd === 'Sun' ||
+        (() => {
+          const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+          const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+          const mins = hh * 60 + mm;
+          return mins < 9 * 60 + 20 || mins >= 15 * 60 + 10;
+        })();
+      setShowMarketOpenEst((prev) => (prev === visible ? prev : visible));
+    };
+    const id = window.setInterval(check, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Deterministic Expected Market Open Prediction for Live Feed
+  const marketOpenPrediction = useMemo(() => {
+    if (!chain || !analysis || !showMarketOpenEst) return null;
+    return predictMarketOpen({
+      chain,
+      analysis,
+      coa: coaAlignmentResult,
+      news: marketNews,
+      indiaVix,
+    });
+  }, [chain, analysis, coaAlignmentResult, marketNews, indiaVix, showMarketOpenEst]);
+
+  // Live 3-second Paper Trading + AI LIMIT Order Watchdog tick (reuses cached coaAlignmentResult!)
+  useEffect(() => {
+    if (!chain || !finalTradeSetup || !analysis || !coaAlignmentResult) return;
+    const prevSpot = prevSpotBySymbolRef.current[chain.symbol];
+    prevSpotBySymbolRef.current[chain.symbol] = chain.spotPrice;
+
+    const supportNewsGate = evaluateNewsTradeGate(marketNewsRef.current, 'SUPPORT');
+    const resNewsGate = evaluateNewsTradeGate(marketNewsRef.current, 'RESISTANCE');
+    const generalNewsGate = evaluateNewsTradeGate(marketNewsRef.current);
+    const coaSoftOrFull =
+      coaAlignmentResult.status === 'FULL_ALIGN' || coaAlignmentResult.status === 'PARTIAL_ALIGN';
+    const effectiveVerified = Boolean(coaAlignmentResult.scenarioVerification?.verified);
+    const coaGate: CoaAutoTradeGate = {
+      aligned:
+        coaSoftOrFull &&
+        effectiveVerified &&
+        !coaAlignmentResult.officialScenario.disabled &&
+        !coaAlignmentResult.layer1.contradiction,
+      status: coaAlignmentResult.status,
+      directionalBias: coaAlignmentResult.officialScenario.directionalBias,
+      scenarioNumber: coaAlignmentResult.officialScenario.number,
+      reason: coaAlignmentResult.headline,
+      coa1Condition: coaAlignmentResult.coa1SummaryHindi,
+      coa2Condition: coaAlignmentResult.coa2SummaryHindi,
+      historyContext: coaAlignmentResult.scenarioVerification?.windowsSummary,
+      newsCondition: generalNewsGate.note,
+      newsBlockedSupport: !supportNewsGate.allowed,
+      newsBlockedResistance: !resNewsGate.allowed,
+      newsShouldTighten: supportNewsGate.shouldTighten || resNewsGate.shouldTighten,
+    };
+
+    setPaperBook((prevBook) => {
+      const { nextBook, events, needsAiConsultation } = evaluatePaperTradingTick(
+        prevBook,
+        finalTradeSetup,
+        chain,
+        effectiveAnchor924,
+        prevSpot,
+        manualEsrValue,
+        effectiveVerified,
+        coaGate
+      );
+      if (needsAiConsultation) {
+        aiReviewPendingTriggerRef.current = true;
+      }
+      if (events.length > 0) {
+        const msg = events[0];
+        if (lastPaperEventToastRef.current !== msg) {
+          lastPaperEventToastRef.current = msg;
+          window.setTimeout(() => showToast(msg), 0);
+        }
+      }
+      return nextBook;
+    });
+  }, [
+    chain,
+    finalTradeSetup,
+    analysis,
+    coaAlignmentResult,
+    effectiveAnchor924,
+    manualEsrValue,
+    showToast,
+  ]);
+
+  const paperCandidates = useMemo(() => {
+    if (!chain || !finalTradeSetup) return [];
+    return buildPaperTradeCandidates(finalTradeSetup, chain, effectiveAnchor924, paperBook);
+  }, [chain, finalTradeSetup, effectiveAnchor924, paperBook]);
+
+  const paperOpenCount = useMemo(
+    () => paperBook.positions.filter((p) => p.status === 'OPEN').length,
+    [paperBook.positions]
+  );
+
+  const pendingLimitCount = useMemo(
+    () => paperBook.pendingOrders.filter((o) => o.status === 'PENDING_LIMIT').length,
+    [paperBook.pendingOrders]
+  );
+
+  const recoveredOrdersCount = useMemo(
+    () =>
+      paperBook.orderHistory.filter(
+        (o) => o.status === 'DELETED_REPLACED' || o.status === 'CANCELLED_INVALID'
+      ).length,
+    [paperBook.orderHistory]
+  );
 
   // Manual immediate save of Log + full Option Chain into the live Google Sheet (date-wise tab)
   const handleSaveSnapshot = useCallback(
@@ -998,12 +1289,12 @@ export default function App() {
       });
       if (!res.ok) {
         const errBody = await res.json().catch(() => null);
-        throw new Error(errBody?.error || 'Could not lock 9:27 anchor.');
+        throw new Error(errBody?.error || 'Could not lock 9:25 anchor.');
       }
       const aData = await res.json();
       if (aData?.anchor?.payload) {
         const locked: Anchor924Data = {
-          capturedAtLabel: String(aData.anchor.capturedAtLabel || '09:27:00 IST'),
+          capturedAtLabel: String(aData.anchor.capturedAtLabel || '09:25:00 IST'),
           capturedType:
             aData.anchor.capturedType === 'exact_927'
               ? 'exact_927'
@@ -1015,10 +1306,10 @@ export default function App() {
         setServerAnchor924(locked);
         setUse924Anchor(true);
         void refreshGoogleSheetsData(false);
-        showToast(`Locked & saved ${symbol} 9:27 EOS/EOR anchor to Google Sheet`);
+        showToast(`Locked & saved ${symbol} 9:25 EOS/EOR anchor to Google Sheet`);
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to lock 9:27 anchor');
+      showToast(err instanceof Error ? err.message : 'Failed to lock 9:25 anchor');
     } finally {
       setLocking924(false);
       setConfirmDialog((cur) => (cur === 'lock_924' ? null : cur));
@@ -1054,6 +1345,39 @@ export default function App() {
         return;
       }
       showToast(err instanceof Error ? err.message : 'Failed deleting Trade_Journal row');
+    }
+  };
+
+  const handleDeleteDateData = async (dateKey: string) => {
+    try {
+      const result = await deleteSheetsDateData(accessToken, dateKey);
+      setSnapshots((prev) =>
+        prev.filter((s) => {
+          const dk =
+            s.dateIst ||
+            new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Asia/Kolkata',
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+            }).format(new Date(s.capturedAtMs));
+          return dk !== dateKey;
+        })
+      );
+      void refreshGoogleSheetsData(false);
+      const tabNote =
+        result.deletedTabs.length > 0 ? ` · Tabs: ${result.deletedTabs.join(', ')}` : '';
+      showToast(
+        result.remoteWarning
+          ? `${dateKey}: ${result.removedSnapshots} rows cleared locally. ${result.remoteWarning}`
+          : `${dateKey} deleted (${result.removedSnapshots} rows${tabNote}) — Trades safe!`
+      );
+    } catch (err) {
+      if (err instanceof GoogleSheetsAuthError) {
+        handleAuthExpired(err.message);
+        return;
+      }
+      showToast(err instanceof Error ? err.message : 'Failed deleting selected date data');
     }
   };
 
@@ -1170,9 +1494,11 @@ export default function App() {
     live: 'Live Desk',
     'option-chain': 'Live Option Chain',
     'eor-eos': 'EOR / EOS',
+    'coa-result': 'COA Result',
     final: 'Final Trade Desk',
     paper: 'Paper Trading Desk',
     'ai-brain': 'AI Trade Brain',
+    news: 'News Result',
     rules: 'COA 1.0 Rules',
     history: 'Sheets DB',
     journal: 'Trade Journal',
@@ -1223,7 +1549,7 @@ export default function App() {
                 <li className="flex items-start gap-2">
                   <Clock className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
                   <span>
-                    Separate date tabs every day: <span className="font-mono text-slate-200">YYYY-MM-DD_Log_5m</span> (every 5 min) &amp; <span className="font-mono text-slate-200">YYYY-MM-DD_Chain_15m</span> (every 15 min), plus <span className="font-mono text-slate-200">Trade_Journal</span>.
+                    Separate date tabs every day: <span className="font-mono text-slate-200">YYYY-MM-DD_Log_5m</span> (every 5 min) &amp; <span className="font-mono text-slate-200">YYYY-MM-DD_Chain_15m</span> (every 10 min), plus <span className="font-mono text-slate-200">Trade_Journal</span>.
                   </span>
                 </li>
                 <li className="flex items-start gap-2">
@@ -1310,8 +1636,13 @@ export default function App() {
         pendingLimitCount={pendingLimitCount}
         recoveredOrdersCount={recoveredOrdersCount}
         aiReviewing={aiReviewing}
+        coaResultStatus={coaAlignmentResult?.status}
+        officialScenarioNumber={coaAlignmentResult?.officialScenario.number}
+        newsBias={marketNews?.overallBias}
         bridgeConnected={Boolean(sheetsStatus?.bridgeConnected || serverTelemetry?.bridgeConnected)}
         mobileOpen={mobileSidebarOpen}
+        themeMode={themeMode}
+        onToggleTheme={toggleThemeMode}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
@@ -1372,6 +1703,25 @@ export default function App() {
                   Option Chain
                 </button>
               )}
+              <button
+                type="button"
+                onClick={toggleThemeMode}
+                className="px-2.5 py-1.5 rounded-md bg-[#111722] hover:bg-slate-800 text-slate-200 border border-slate-700 inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title={themeMode === 'night' ? 'Switch to Day (Light) Mode' : 'Switch to Night (Dark) Mode'}
+                aria-label={themeMode === 'night' ? 'Switch to Day Mode' : 'Switch to Night Mode'}
+              >
+                {themeMode === 'night' ? (
+                  <>
+                    <Sun className="w-3.5 h-3.5 text-amber-300" />
+                    <span className="hidden sm:inline">Day</span>
+                  </>
+                ) : (
+                  <>
+                    <Moon className="w-3.5 h-3.5 text-indigo-500" />
+                    <span className="hidden sm:inline">Night</span>
+                  </>
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => setConfirmDialog('sign_out')}
@@ -1467,17 +1817,11 @@ export default function App() {
 
               {/* Right Controls: Locked Live 3s, Manual Refresh, Background Excel Auto-Save (5m Log + 15m Chain) & Alerts */}
               <div className="flex flex-wrap items-center gap-2">
-                <span
-                  title="3-second live NSE feed polling is permanently enabled"
-                  className="px-3 py-1.5 text-xs font-medium rounded-md border inline-flex items-center gap-1.5 whitespace-nowrap select-none bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  <span className="font-mono tabular-nums">Live 3s ({countdown}s)</span>
-                </span>
+                <LiveCountdownPill />
 
                 <button
                   type="button"
-                  onClick={() => fetchLiveChain(symbol, selectedExpiry || undefined)}
+                  onClick={() => fetchLiveChain(symbol, selectedExpiry || undefined, true)}
                   className="p-1.5 rounded-md bg-[#0B0F17] border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
                   title="Fetch fresh option chain now"
                   aria-label="Refresh option chain"
@@ -1485,9 +1829,9 @@ export default function App() {
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingChain ? 'animate-spin' : ''}`} />
                 </button>
 
-                {/* Background Google Sheets Auto-Save: 5m Log + 15m Option Chain (08:50 AM – 03:45 PM IST, separate tab per date) */}
+                {/* Background Google Sheets Auto-Save: 5m Log + 5m Option Chain (08:50 AM – 03:45 PM IST, separate tab per date) */}
                 <span
-                  title="Server background scheduler auto-saves 5-min Logs & 15-min Option Chains into date-wise Google Sheet tabs strictly between 08:50 AM and 03:45 PM IST even when your phone app is closed"
+                  title="Server background scheduler auto-saves 5-min Logs & 5-min Option Chains into date-wise Google Sheet tabs strictly between 08:50 AM and 03:45 PM IST even when your phone app is closed"
                   className={`px-2.5 py-1.5 text-xs font-medium rounded-md border inline-flex items-center gap-1.5 whitespace-nowrap select-none ${
                     autoSaveWindow.active
                       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
@@ -1497,8 +1841,8 @@ export default function App() {
                   <FileSpreadsheet className="w-3.5 h-3.5" />
                   <span className="font-mono tabular-nums">
                     {autoSaveWindow.active
-                      ? 'G-Sheet 5m Log / 15m Chain (ON)'
-                      : 'G-Sheet 5m/15m (Wait 8:50–3:45)'}
+                      ? 'G-Sheet 5m Log / 5m Chain (ON)'
+                      : 'G-Sheet 5m/5m (Wait 8:50–3:45)'}
                   </span>
                 </span>
 
@@ -1587,106 +1931,65 @@ export default function App() {
                   </section>
                 )}
 
-                {/* 9:27 AM IST Anchor Strip (auto-saved at 09:27 AM IST & drives calibrated EOS / EOR levels) */}
-                <section className="bg-[#111722] border border-slate-800/90 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                    <Clock
-                      className={`w-4 h-4 shrink-0 ${
-                        analysis.anchor924 ? 'text-amber-400' : 'text-slate-400'
-                      }`}
-                    />
-                    {analysis.anchor924 ? (
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <span className="font-semibold text-amber-300">
-                          {analysis.anchor924.capturedType === 'exact_927' ||
-                          analysis.anchor924.capturedType === 'exact_924'
-                            ? '9:27 AM IST Saved Anchor'
-                            : analysis.anchor924.capturedType === 'sheets_saved'
-                              ? '9:27 AM IST Sheet Anchor'
-                              : 'Locked 9:27 Anchor'}
-                        </span>
-                        <span className="font-mono tabular-nums text-slate-400">
-                          ({analysis.anchor924.capturedAtLabel})
-                        </span>
-                        <span className="text-slate-600" aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums text-slate-200">
-                          Spot {analysis.anchor924.spotPrice.toFixed(1)} · ATM {analysis.anchor924.atmStrike927}
-                        </span>
-                        <span className="text-slate-600" aria-hidden="true">·</span>
-                        <span
-                          className={`font-mono tabular-nums font-semibold ${
-                            analysis.anchor924.offsetPts927 >= 0 ? 'text-emerald-300' : 'text-rose-300'
-                          }`}
-                        >
-                          Offset {analysis.anchor924.offsetPts927 >= 0 ? '+' : ''}
-                          {analysis.anchor924.offsetPts927.toFixed(1)}
-                        </span>
-                        <span className="text-slate-600" aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums text-sky-300">
-                          9:27 Sup {analysis.anchor924.supportStrike} (EOS {analysis.anchor924.eosPrice.toFixed(1)})
-                        </span>
-                        <span className="text-slate-600" aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums text-amber-300">
-                          9:27 Res {analysis.anchor924.resistanceStrike} (EOR {analysis.anchor924.eorPrice.toFixed(1)})
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="text-slate-300">
-                        <span className="font-semibold text-white">9:27 AM IST Auto-Capture Ready</span>
-                        <span className="text-slate-600 mx-2" aria-hidden="true">·</span>
-                        <span className="text-slate-400">
-                          Server auto-saves real NSE chain at 09:27 AM IST to lock ATM offset + EOS &amp; EOR across all strikes, or lock now.
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {analysis.anchor924 && (
-                      <div className="flex items-center gap-1 p-0.5 bg-[#0B0F17] border border-slate-800 rounded-md">
-                        <button
-                          type="button"
-                          onClick={() => setUse924Anchor(true)}
-                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                            use924Anchor
-                              ? 'bg-amber-600 text-slate-950 font-semibold'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          9:27 EOS/EOR
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setUse924Anchor(false)}
-                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                            !use924Anchor
-                              ? 'bg-slate-800 text-white'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          Live EOS/EOR
-                        </button>
-                      </div>
-                    )}
-
-                    {analysis.anchor924 ? (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500/10 border border-amber-500/35 text-xs font-medium text-amber-200 font-mono tabular-nums">
-                        <Lock className="w-3.5 h-3.5 text-amber-400" />
-                        9:27 Locked
+                {/* Expected Market Open Predictor (Live Desk) — visible before 09:20 IST and after 15:10 IST */}
+                {showMarketOpenEst && marketOpenPrediction && (
+                  <section className="bg-[#111722] border border-slate-800/90 rounded-lg px-4 py-3 space-y-2">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                        Market Open Est.
                       </span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDialog('lock_924')}
-                        disabled={locking924}
-                        className="px-3 py-1.5 text-xs font-medium bg-[#182234] hover:bg-slate-700 text-amber-200 border border-amber-500/40 rounded-md inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                      <span
+                        className={`px-2 py-0.5 text-[11px] font-mono font-bold rounded border ${
+                          marketOpenPrediction.call === 'GAP UP'
+                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                            : marketOpenPrediction.call === 'GAP DOWN'
+                              ? 'bg-rose-500/15 border-rose-500/45 text-rose-300'
+                              : 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                        }`}
                       >
-                        <Lock className="w-3.5 h-3.5 text-amber-400" />
-                        {locking924 ? 'Locking...' : 'Save & Lock 9:27 Anchor'}
-                      </button>
-                    )}
-                  </div>
-                </section>
+                        {marketOpenPrediction.call}
+                      </span>
+                      <span className="font-mono tabular-nums font-bold text-white">
+                        {marketOpenPrediction.expectedOpenLow.toLocaleString('en-IN')} –{' '}
+                        {marketOpenPrediction.expectedOpenHigh.toLocaleString('en-IN')}
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-300">
+                        ({marketOpenPrediction.expectedPointsLabel})
+                      </span>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span className="font-mono text-amber-300">
+                        {marketOpenPrediction.confidencePct}% conf.
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {marketOpenPrediction.factors.map((f, idx) => (
+                        <span
+                          key={`${f.label}-${idx}`}
+                          className={`px-2 py-0.5 text-[10px] font-mono rounded border ${
+                            f.signal === 'BULLISH'
+                              ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                              : f.signal === 'BEARISH'
+                                ? 'bg-rose-500/10 border-rose-500/35 text-rose-300'
+                                : 'bg-[#0B0F17] border-slate-700/80 text-slate-300'
+                          }`}
+                        >
+                          {f.label}
+                        </span>
+                      ))}
+                    </div>
+
+                    <div className="text-[11px] text-slate-400">
+                      Base Spot <span className="font-mono text-slate-200">{marketOpenPrediction.baseSpot.toLocaleString('en-IN', { maximumFractionDigits: 1 })}</span> se net score{' '}
+                      <span className="font-mono text-slate-200">{marketOpenPrediction.score > 0 ? `+${marketOpenPrediction.score}` : marketOpenPrediction.score}</span>{' '}
+                      ({marketOpenPrediction.call === 'GAP UP'
+                        ? 'Bullish signals zyada hain — upar open ki sambhavna'
+                        : marketOpenPrediction.call === 'GAP DOWN'
+                          ? 'Bearish signals zyada hain — neeche open ki sambhavna'
+                          : 'Signals balanced hain — flat / range open ki sambhavna'}).
+                    </div>
+                  </section>
+                )}
 
                 {/* Key Market & LTP Reversal Strip (flat hairline dividers, zero card sandwich) */}
                 <section className="bg-[#111722] border border-slate-800/90 rounded-lg grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80">
@@ -1716,35 +2019,52 @@ export default function App() {
                   </div>
 
                   <div className="p-4">
-                    <div className="text-xs text-slate-400">Active COA 1.0 Rule</div>
-                    <div className="mt-1 text-lg font-bold text-emerald-400">
-                      Scenario {analysis.scenario.number}
+                    <div className="text-xs text-slate-400">
+                      {coaAlignmentResult ? `COA Result (${coaAlignmentResult.officialScenario.code})` : 'Active COA Rule'}
+                    </div>
+                    <div
+                      className={`mt-1 text-lg font-bold ${
+                        coaAlignmentResult
+                          ? coaAlignmentResult.officialScenario.directionalBias === 'BULLISH'
+                            ? 'text-emerald-400'
+                            : coaAlignmentResult.officialScenario.directionalBias === 'BEARISH'
+                              ? 'text-rose-400'
+                              : coaAlignmentResult.officialScenario.directionalBias === 'CONFUSION'
+                                ? 'text-amber-300'
+                                : 'text-sky-300'
+                          : 'text-emerald-400'
+                      }`}
+                    >
+                      Scenario {coaAlignmentResult ? coaAlignmentResult.officialScenario.number : analysis.scenario.number}
                     </div>
                     <div className="text-[11px] text-slate-300 mt-0.5">
-                      {analysis.scenario.bias} · {analysis.marketDirection}
+                      {coaAlignmentResult
+                        ? `${coaAlignmentResult.officialScenario.structureBias} · ${coaAlignmentResult.officialScenario.directionalBias}`
+                        : `${analysis.scenario.bias} · ${analysis.marketDirection}`}
                     </div>
                   </div>
 
                   <div className="p-4">
                     <div className="text-xs text-slate-400">
-                      Support (Put Side){analysis.using924Anchor ? ' · 9:27 EOS' : ''}
+                      Support (Put Side){analysis.using924Anchor ? ' · 9:25 EOS' : ''}
                     </div>
-                    <div className="mt-1 flex items-baseline gap-2">
+                    <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                       <span className="text-lg font-bold font-mono tabular-nums text-emerald-300">
                         {analysis.support.primaryStrike}
                       </span>
                       <span className="text-xs">
                         <ShiftInline
-                          state={analysis.support.state}
+                          state={coaAlignmentResult?.officialSupportState ?? analysis.support.state}
                           pct={analysis.support.secondaryPct}
                           targetStrike={analysis.support.secondaryStrike}
+                          shiftMemory={coaAlignmentResult?.shiftMemory?.support}
                         />
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-400 mt-0.5 font-mono tabular-nums">
                       {analysis.using924Anchor ? (
                         <>
-                          <span className="text-sky-300">9:27 EOS {analysis.eosPrice.toFixed(1)}</span>
+                          <span className="text-sky-300">9:25 EOS {analysis.eosPrice.toFixed(1)}</span>
                           {' · '}Live {analysis.liveEosPrice.toFixed(1)}
                         </>
                       ) : (
@@ -1757,24 +2077,25 @@ export default function App() {
 
                   <div className="p-4">
                     <div className="text-xs text-slate-400">
-                      Resistance (Call Side){analysis.using924Anchor ? ' · 9:27 EOR' : ''}
+                      Resistance (Call Side){analysis.using924Anchor ? ' · 9:25 EOR' : ''}
                     </div>
-                    <div className="mt-1 flex items-baseline gap-2">
+                    <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                       <span className="text-lg font-bold font-mono tabular-nums text-rose-300">
                         {analysis.resistance.primaryStrike}
                       </span>
                       <span className="text-xs">
                         <ShiftInline
-                          state={analysis.resistance.state}
+                          state={coaAlignmentResult?.officialResistanceState ?? analysis.resistance.state}
                           pct={analysis.resistance.secondaryPct}
                           targetStrike={analysis.resistance.secondaryStrike}
+                          shiftMemory={coaAlignmentResult?.shiftMemory?.resistance}
                         />
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-400 mt-0.5 font-mono tabular-nums">
                       {analysis.using924Anchor ? (
                         <>
-                          <span className="text-amber-300">9:27 EOR {analysis.eorPrice.toFixed(1)}</span>
+                          <span className="text-amber-300">9:25 EOR {analysis.eorPrice.toFixed(1)}</span>
                           {' · '}Live {analysis.liveEorPrice.toFixed(1)}
                         </>
                       ) : (
@@ -1803,9 +2124,10 @@ export default function App() {
                   </div>
                 </section>
 
-                {/* Live NIFTY 50 5-Min Candlestick Chart with 9:24 AM IST EOR & EOS Horizontal Lines */}
+                {/* Live NIFTY 50 5-Min Candlestick Chart with 9:25 AM IST + Live COA Result Lines */}
                 <NiftyLiveChart
                   analysis={analysis}
+                  coaResult={coaAlignmentResult}
                   spotChange={chain?.spotChange ?? 0}
                   locking924={locking924}
                   onLock924={() => setConfirmDialog('lock_924')}
@@ -1837,7 +2159,7 @@ export default function App() {
                 {/* COA 1.0 Rules Matrix (hidden from UI while keeping code intact) */}
                 {SHOW_COA_10_RULES && (
                   <CoaMatrix
-                    activeScenarioNumber={analysis.scenario.number}
+                    activeScenarioNumber={coaAlignmentResult?.officialScenario.number ?? analysis.scenario.number}
                     selectedScenario={inspectedRuleNum}
                     onSelectScenario={(n) => setInspectedRuleNum(n === inspectedRuleNum ? undefined : n)}
                     compact
@@ -1895,6 +2217,37 @@ export default function App() {
           />
         )}
 
+        {/* TAB: COA RESULT (Read-Only 4-Layer COA 1.0 x COA 2.0 Alignment — NOT auto-executed) */}
+        {activeTab === 'coa-result' && (
+          <CoaResultView
+            result={coaAlignmentResult}
+            spotPrice={analysis?.spotPrice ?? chain?.spotPrice ?? 0}
+            eosPrice={
+              analysis
+                ? (() => {
+                    const off = analysis.offsetPts927 ?? analysis.anchor924?.offsetPts927 ?? null;
+                    const step = INDEX_CONFIG[analysis.symbol].strikeStep;
+                    return off !== null
+                      ? Math.round((analysis.support.primaryStrike - step + off) * 100) / 100
+                      : analysis.liveEosPrice;
+                  })()
+                : 0
+            }
+            eorPrice={
+              analysis
+                ? (() => {
+                    const off = analysis.offsetPts927 ?? analysis.anchor924?.offsetPts927 ?? null;
+                    return off !== null
+                      ? Math.round((analysis.resistance.primaryStrike + off) * 100) / 100
+                      : analysis.liveEorPrice;
+                  })()
+                : 0
+            }
+            touchOverride={coaTouchOverride}
+            onChangeTouchOverride={setCoaTouchOverride}
+          />
+        )}
+
         {/* TAB 2: FINAL TRADE DESK (15-Min Scenario Rules on 9:27 AM IST EOS/EOR + Market Rukh + COA 1.0) */}
         {activeTab === 'final' && (
           <>
@@ -1910,6 +2263,22 @@ export default function App() {
                   vix={indiaVix}
                   locking924={locking924}
                   onLock924Once={() => setConfirmDialog('lock_924')}
+                  coaStatus={coaAlignmentResult?.status}
+                  coaSummary={
+                    coaAlignmentResult
+                      ? {
+                          anchorStrike: coaAlignmentResult.layer1.anchor.strike,
+                          stateLabel: coaAlignmentResult.layer1.anchor.shortLabel,
+                          bias: coaAlignmentResult.layer1.anchor.bias,
+                          status: coaAlignmentResult.status,
+                          windowsSummary: coaAlignmentResult.scenarioVerification?.windowsSummary,
+                          newsShortTag: formatNewsShortTag(marketNews),
+                          newsRiskHigh:
+                            marketNews?.riskLevel === 'HIGH' || marketNews?.riskLevel === 'EXTREME',
+                          briefReason: coaAlignmentResult.headline,
+                        }
+                      : null
+                  }
                   onSetSpotLtpAlert={(tier, side) => {
                     const targetLtp = side === 'CE' ? tier.buyOptionLtp : tier.buyOptionLtp;
                     if (targetLtp > 0) {
@@ -1930,6 +2299,7 @@ export default function App() {
                 {analysis && (
                   <NiftyLiveChart
                     analysis={analysis}
+                    coaResult={coaAlignmentResult}
                     spotChange={chain?.spotChange ?? 0}
                     locking924={locking924}
                     onLock924={() => setConfirmDialog('lock_924')}
@@ -1947,7 +2317,7 @@ export default function App() {
 
                 {SHOW_COA_10_RULES && analysis && (
                   <CoaMatrix
-                    activeScenarioNumber={analysis.scenario.number}
+                    activeScenarioNumber={coaAlignmentResult?.officialScenario.number ?? analysis.scenario.number}
                     selectedScenario={inspectedRuleNum}
                     onSelectScenario={(n) => setInspectedRuleNum(n === inspectedRuleNum ? undefined : n)}
                     compact
@@ -2020,6 +2390,16 @@ export default function App() {
           </div>
         )}
 
+        {/* TAB: LIVE MARKET NEWS RESULT & TRADE GUARD */}
+        {activeTab === 'news' && (
+          <NewsResultView
+            news={marketNews}
+            loading={loadingNews}
+            error={newsError}
+            onRefresh={() => void fetchMarketNewsClient(true)}
+          />
+        )}
+
         {/* TAB 4: LIVE GOOGLE SHEETS OPTION CHAIN DATABASE */}
         {activeTab === 'history' && (
           <HistoryView
@@ -2031,6 +2411,7 @@ export default function App() {
             onSaveCurrentNow={() => setConfirmDialog('save_now')}
             onReconnectSheets={() => void handleGoogleSignIn(authUser?.email || serverSessionUser?.email)}
             onOpenCloudServer={() => setActiveTab('server')}
+            onDeleteDateData={handleDeleteDateData}
           />
         )}
 
@@ -2067,14 +2448,6 @@ export default function App() {
           />
         )}
       </main>
-
-      {/* Quiet Footer */}
-      <footer className="border-t border-slate-800/80 py-4 px-6 mt-8">
-        <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <span>My AI TRADER — NIFTY 50 Option Chain Calculator</span>
-          <span>Educational &amp; analytical tool based on Chart of Accuracy 1.0 rules. Not SEBI investment advice.</span>
-        </div>
-      </footer>
       </div>
 
       {/* Explicit Confirmation Modal for Google Sheets Mutating Actions */}
@@ -2091,8 +2464,8 @@ export default function App() {
 
       <ConfirmActionModal
         open={confirmDialog === 'lock_924'}
-        title="Lock & Save 9:27 Anchor to Google Sheet?"
-        description={`Lock today's ${INDEX_CONFIG[symbol].label} 9:27 EOS/EOR anchor from the live option chain and calibrate all strike EOR/EOS values with its spot-strike offset?`}
+        title="Lock & Save 9:25 Anchor to Google Sheet?"
+        description={`Lock today's ${INDEX_CONFIG[symbol].label} 9:25 EOS/EOR anchor from the live option chain and calibrate all strike EOR/EOS values with its spot-strike offset?`}
         confirmLabel="Lock & Save Anchor"
         tone="amber"
         busy={locking924}

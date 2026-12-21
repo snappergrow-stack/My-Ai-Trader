@@ -68,6 +68,12 @@ export interface PaperLimitOrder {
   errorCode?: string;
   failureCause?: string;
   aiResolutionNote?: string;
+  entryReason?: string;
+  coa1Condition?: string;
+  coa2Condition?: string;
+  coaAlignmentStatus?: string;
+  newsCondition?: string;
+  historyContext?: string;
   createdAtMs: number;
   createdAtIst: string;
   updatedAtMs: number;
@@ -125,6 +131,12 @@ export interface PaperPosition {
   spotAtExit?: number;
   exitLtp?: number;
   aiLastManagedNote?: string;
+  entryReason?: string;
+  coa1Condition?: string;
+  coa2Condition?: string;
+  coaAlignmentStatus?: string;
+  newsCondition?: string;
+  historyContext?: string;
   legs: PaperOrderLeg[];
 }
 
@@ -205,9 +217,16 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+// Strict NSE Paper Trading market-hour window (IST, Mon–Fri)
+export const TRADE_WINDOW_START_MIN = 9 * 60 + 25; // 09:25 AM IST
+export const TRADE_WINDOW_END_MIN = 15 * 60; // 03:00 PM IST
+export const AUTO_SQUARE_OFF_MIN = 15 * 60 + 10; // 03:10 PM IST
+
 function getIstMeta(date = new Date()): {
   dateKey: string;
   dayName: string;
+  isWeekday: boolean;
+  minutesOfDay: number;
   monthKey: string;
   monthLabel: string;
   timeLabel: string;
@@ -234,22 +253,49 @@ function getIstMeta(date = new Date()): {
     year: 'numeric',
   }).format(date);
 
-  const timeLabel =
-    new Intl.DateTimeFormat('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).format(date) + ' IST';
+  const hmParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const hh = Number(hmParts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
+  const mm = Number(hmParts.find((p) => p.type === 'minute')?.value ?? '0');
+  const ss = hmParts.find((p) => p.type === 'second')?.value ?? '00';
+  const minutesOfDay = hh * 60 + mm;
+  const timeLabel = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${ss} IST`;
+  const isWeekday = dayName !== 'Sat' && dayName !== 'Sun';
 
   return {
     dateKey: `${y}-${m}-${d}`,
     dayName,
+    isWeekday,
+    minutesOfDay,
     monthKey: `${y}-${m}`,
     monthLabel,
     timeLabel,
     timestampMs: date.getTime(),
+  };
+}
+
+export function getTradeWindowStatusIst(date = new Date()): {
+  isWeekday: boolean;
+  minutesOfDay: number;
+  timeLabel: string;
+  canExecuteNewTrade: boolean;
+  shouldAutoSquareOff: boolean;
+} {
+  const meta = getIstMeta(date);
+  return {
+    isWeekday: meta.isWeekday,
+    minutesOfDay: meta.minutesOfDay,
+    timeLabel: meta.timeLabel,
+    canExecuteNewTrade:
+      meta.isWeekday &&
+      meta.minutesOfDay >= TRADE_WINDOW_START_MIN &&
+      meta.minutesOfDay <= TRADE_WINDOW_END_MIN,
+    shouldAutoSquareOff: meta.isWeekday && meta.minutesOfDay >= AUTO_SQUARE_OFF_MIN,
   };
 }
 
@@ -500,10 +546,15 @@ export function removeCustomSpotTrigger(
   };
 }
 
+let lastSavedPaperJson = '';
+
 export function savePaperBookState(state: PaperBookState): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(PAPER_STORAGE_KEY, JSON.stringify(state));
+    const serialized = JSON.stringify(state);
+    if (serialized === lastSavedPaperJson) return;
+    lastSavedPaperJson = serialized;
+    window.localStorage.setItem(PAPER_STORAGE_KEY, serialized);
   } catch {
     // Ignore storage quota errors
   }
@@ -636,10 +687,8 @@ export function buildPaperTradeCandidates(
       ultraTier?.triggerSpotPrice ??
       get924LevelForStrike(supBase - step, 'EOS', step, livePayload, anchor924Data, manualEsrValue);
 
-    if (!riskyDisabledScenario) {
-      const riskySpot =
-        riskyTier?.triggerSpotPrice ??
-        get924LevelForStrike(supBase + step, 'EOS', step, livePayload, anchor924Data, manualEsrValue);
+    if (!riskyDisabledScenario && riskyTier) {
+      const riskySpot = riskyTier.triggerSpotPrice;
       const safeSlSpot = round2(safeSpot - slPts);
       const riskyRiskPts = Math.max(slPts, round2(riskySpot - safeSlSpot));
       const riskyTargetSpot = round2(riskySpot + riskyRiskPts);
@@ -815,10 +864,8 @@ export function buildPaperTradeCandidates(
       ultraTier?.triggerSpotPrice ??
       get924LevelForStrike(resBase + step, 'EOR', step, livePayload, anchor924Data, manualEsrValue);
 
-    if (!riskyDisabledScenario) {
-      const riskySpot =
-        riskyTier?.triggerSpotPrice ??
-        get924LevelForStrike(resBase - step, 'EOR', step, livePayload, anchor924Data, manualEsrValue);
+    if (!riskyDisabledScenario && riskyTier) {
+      const riskySpot = riskyTier.triggerSpotPrice;
       const safeSlSpot = round2(safeSpot + slPts);
       const riskyRiskPts = Math.max(slPts, round2(safeSlSpot - riskySpot));
       const riskyTargetSpot = round2(riskySpot - riskyRiskPts);
@@ -1114,6 +1161,12 @@ function fillLimitEntryOrderIntoBook(
     openedDayName: nowMeta.dayName,
     openedMonthKey: nowMeta.monthKey,
     openedMonthLabel: nowMeta.monthLabel,
+    entryReason: order.entryReason,
+    coa1Condition: order.coa1Condition,
+    coa2Condition: order.coa2Condition,
+    coaAlignmentStatus: order.coaAlignmentStatus,
+    newsCondition: order.newsCondition,
+    historyContext: order.historyContext,
     aiLastManagedNote: `LIMIT entry filled @ ₹${tickedFill.toFixed(2)} · Opt Target ₹${order.targetOptionLtp.toFixed(2)} · Spot SL ${order.stopLossSpot.toFixed(1)}`,
     legs: [
       {
@@ -1226,7 +1279,15 @@ export function submitLimitOrderForCandidate(
   book: PaperBookState,
   candidate: PaperTradeSetupCandidate,
   scenarioNumber: number,
-  options?: { limitPriceOverride?: number }
+  options?: {
+    limitPriceOverride?: number;
+    entryReason?: string;
+    coa1Condition?: string;
+    coa2Condition?: string;
+    coaAlignmentStatus?: string;
+    newsCondition?: string;
+    historyContext?: string;
+  }
 ): { nextBook: PaperBookState; actionMessage: string } {
   if (!candidate.eligible || candidate.lots <= 0) {
     return { nextBook: book, actionMessage: 'Rule not eligible for LIMIT Trade.' };
@@ -1277,6 +1338,12 @@ export function submitLimitOrderForCandidate(
     isAddOnToExistingRisky: candidate.isAddOnToExistingRisky,
     status: 'PENDING_LIMIT',
     retryCount: 0,
+    entryReason: options?.entryReason ?? candidate.ruleSummary,
+    coa1Condition: options?.coa1Condition,
+    coa2Condition: options?.coa2Condition,
+    coaAlignmentStatus: options?.coaAlignmentStatus,
+    newsCondition: options?.newsCondition,
+    historyContext: options?.historyContext,
     createdAtMs: nowMeta.timestampMs,
     createdAtIst: nowMeta.timeLabel,
     updatedAtMs: nowMeta.timestampMs,
@@ -1500,11 +1567,26 @@ export function cancelInvalidLimitOrder(
   };
 }
 
+export interface CoaAutoTradeGate {
+  aligned: boolean;
+  status?: 'FULL_ALIGN' | 'PARTIAL_ALIGN' | 'CONFLICT' | 'UNDEFINED_WAIT';
+  directionalBias?: 'BULLISH' | 'BEARISH' | 'RANGE' | 'CONFUSION';
+  scenarioNumber?: number;
+  reason?: string;
+  coa1Condition?: string;
+  coa2Condition?: string;
+  historyContext?: string;
+  newsCondition?: string;
+  newsBlockedSupport?: boolean;
+  newsBlockedResistance?: boolean;
+  newsShouldTighten?: boolean;
+}
+
 /**
  * Runs every 3-second live tick:
  * 1) Evaluates all PENDING_LIMIT orders (fills if live option LTP meets LIMIT; or diagnoses non-execution -> DELETES & immediately RE-PLACES corrected LIMIT order)
  * 2) Updates OPEN positions MTM, auto-trails Spot SL when in profit, and triggers strict LIMIT exits on Option Target / 1:1 Spot Target / 50-pt Spot SL
- * 3) Auto-submits strict LIMIT entries for Final Trade Desk setups on AT_ZONE arrival
+ * 3) Auto-submits strict LIMIT entries for Final Trade Desk setups on AT_ZONE arrival ONLY when COA Result is strictly aligned with COA 1.0
  */
 export function evaluatePaperTradingTick(
   book: PaperBookState,
@@ -1512,7 +1594,13 @@ export function evaluatePaperTradingTick(
   livePayload: OptionChainPayload,
   anchor924Data: Anchor924Data | null,
   prevSpotPrice?: number,
-  manualEsrValue: number | null = null
+  manualEsrValue: number | null = null,
+  scenarioVerified = true,
+  coaGate: CoaAutoTradeGate = {
+    aligned: false,
+    status: 'UNDEFINED_WAIT',
+    reason: 'COA Result alignment pending',
+  }
 ): {
   nextBook: PaperBookState;
   candidates: PaperTradeSetupCandidate[];
@@ -1520,11 +1608,69 @@ export function evaluatePaperTradingTick(
   needsAiConsultation: boolean;
 } {
   const nowMeta = getIstMeta();
+  const canExecuteNewTrade =
+    nowMeta.isWeekday &&
+    nowMeta.minutesOfDay >= TRADE_WINDOW_START_MIN &&
+    nowMeta.minutesOfDay <= TRADE_WINDOW_END_MIN;
+  const shouldAutoSquareOff =
+    nowMeta.isWeekday && nowMeta.minutesOfDay >= AUTO_SQUARE_OFF_MIN;
   const events: string[] = [];
   let workingBook: PaperBookState = book;
   let changed = false;
   let needsAiConsultation = false;
   const closedSidesThisTick = new Set<PaperZoneSide>();
+
+  // Step 0: At 03:10 PM IST or later, cancel all pending entry LIMIT orders & square off ALL open positions immediately
+  if (shouldAutoSquareOff) {
+    const entryPendings = workingBook.pendingOrders.filter(
+      (o) =>
+        o.status === 'PENDING_LIMIT' &&
+        o.transactionType === 'SELL' &&
+        o.symbol === livePayload.symbol
+    );
+    for (const ord of entryPendings) {
+      workingBook = cancelInvalidLimitOrder(
+        workingBook,
+        ord.id,
+        '3:10 PM IST Auto Square-Off — Entry LIMIT cancelled',
+        'AUTO_WATCHDOG'
+      );
+      events.push('3:10 PM IST Auto Square-Off: Cancelled pending entry LIMIT order');
+      changed = true;
+    }
+
+    const openForSymbol = workingBook.positions.filter(
+      (p) => p.status === 'OPEN' && p.symbol === livePayload.symbol
+    );
+    for (const pos of openForSymbol) {
+      const row = livePayload.strikes.find((r) => r.strike === pos.otmStrike);
+      const exitLtp = row ? (pos.optionSide === 'CE' ? row.ceLtp : row.peLtp) : pos.currentLtp;
+      const queued = queueLimitExitOrder(workingBook, pos.id, 'MANUAL_LIMIT', exitLtp);
+      workingBook = queued.nextBook;
+      const exitOrd = workingBook.pendingOrders.find(
+        (o) =>
+          o.status === 'PENDING_LIMIT' &&
+          o.positionId === pos.id &&
+          o.transactionType === 'BUY_TO_CLOSE'
+      );
+      if (exitOrd) {
+        closedSidesThisTick.add(pos.zoneSide);
+        workingBook = finalizePositionExitViaLimit(
+          workingBook,
+          { ...pos, currentLtp: exitLtp },
+          exitLtp,
+          livePayload.spotPrice,
+          'CLOSED',
+          '3:10 PM IST Auto Square-Off',
+          exitOrd
+        );
+        events.push(
+          `3:10 PM IST Auto Square-Off: Closed ${pos.symbol} ${pos.otmStrike} ${pos.optionSide} @ ₹${roundToNseTick(exitLtp).toFixed(2)}`
+        );
+        changed = true;
+      }
+    }
+  }
 
   // Step 1: Process PENDING_LIMIT orders (fills, failures, auto-delete & instant LIMIT replacement)
   const pendingForSymbol = workingBook.pendingOrders.filter(
@@ -1726,6 +1872,53 @@ export function evaluatePaperTradingTick(
       }
     }
 
+    // Active scenario / COA 2.0 / News post-entry trade management
+    let mgmtNote: string | undefined = pos.aiLastManagedNote;
+    let shouldDefendExit = false;
+    let defendExitReason = '';
+    const isPosBullish = pos.optionSide === 'PE'; // Selling PE at Support = Bullish
+    const biasOpposite =
+      (isPosBullish && coaGate.directionalBias === 'BEARISH') ||
+      (!isPosBullish && coaGate.directionalBias === 'BULLISH');
+    const newsOppositeBlocked = isPosBullish
+      ? Boolean(coaGate.newsBlockedSupport)
+      : Boolean(coaGate.newsBlockedResistance);
+    const coaOpposite = coaGate.status === 'CONFLICT' || biasOpposite || newsOppositeBlocked;
+
+    if (coaOpposite) {
+      // Tighten SL immediately to breakeven if in profit, or cut tightly if losing past boundary
+      if (spotProgress > 8) {
+        const tightBe = round2(pos.spotAtEntry);
+        if (
+          trailingSlSpot === null ||
+          (isPosBullish ? tightBe > trailingSlSpot : tightBe < trailingSlSpot)
+        ) {
+          trailingSlSpot = tightBe;
+        }
+        mgmtNote = `Alert (${nowMeta.timeLabel}): ${newsOppositeBlocked ? 'News turned opposite' : `Scenario/COA flipped (${coaGate.status ?? 'CONFLICT'})`} — SL tightened to entry ${tightBe.toFixed(1)} to lock capital.`;
+      } else {
+        const supBound = setup.supportPlan.baseStrike - INDEX_CONFIG[pos.symbol].strikeStep;
+        const resBound = setup.resistancePlan.baseStrike + INDEX_CONFIG[pos.symbol].strikeStep;
+        const brokenBoundary = isPosBullish
+          ? livePayload.spotPrice < supBound
+          : livePayload.spotPrice > resBound;
+        const badLossMove = spotProgress <= -Math.max(25, pos.stopLossPoints * 0.55);
+        if (brokenBoundary || badLossMove) {
+          shouldDefendExit = true;
+          defendExitReason = newsOppositeBlocked
+            ? `News Shield Auto-Exit (${coaGate.newsCondition || 'High opposite news'})`
+            : `Scenario/COA Reversal Exit (Entry S${pos.scenarioNumber} → Live S${setup.scenarioNumber} · ${coaGate.status ?? 'CONFLICT'})`;
+          mgmtNote = defendExitReason;
+        } else {
+          mgmtNote = `Watch (${nowMeta.timeLabel}): ${newsOppositeBlocked ? 'Opposite news' : `COA ${coaGate.status ?? 'CONFLICT'}`} — defending within S-1 EOS (${supBound.toFixed(0)}) ↔ R+1 EOR (${resBound.toFixed(0)}).`;
+        }
+      }
+    } else if (coaGate.status === 'PARTIAL_ALIGN') {
+      mgmtNote = `Holding (Soft Align · S${setup.scenarioNumber}) — live bias supportive, trailing SL active.`;
+    } else if (coaGate.status === 'FULL_ALIGN') {
+      mgmtNote = `Holding (Full Align · S${setup.scenarioNumber}) — scenario & COA 2.0 aligned with position.`;
+    }
+
     const effectiveSlSpot =
       trailingSlSpot !== null
         ? pos.optionSide === 'PE'
@@ -1733,7 +1926,12 @@ export function evaluatePaperTradingTick(
           : Math.min(pos.stopLossSpot, trailingSlSpot)
         : pos.stopLossSpot;
 
-    if (liveLtp !== pos.currentLtp || mtm !== pos.unrealizedPnl || trailingSlSpot !== pos.trailingSlSpot) {
+    if (
+      liveLtp !== pos.currentLtp ||
+      mtm !== pos.unrealizedPnl ||
+      trailingSlSpot !== pos.trailingSlSpot ||
+      mgmtNote !== pos.aiLastManagedNote
+    ) {
       workingBook = {
         ...workingBook,
         positions: workingBook.positions.map((p) =>
@@ -1743,11 +1941,35 @@ export function evaluatePaperTradingTick(
                 currentLtp: liveLtp,
                 unrealizedPnl: mtm,
                 trailingSlSpot,
+                aiLastManagedNote: mgmtNote,
               }
             : p
         ),
       };
       changed = true;
+    }
+
+    if (shouldDefendExit) {
+      closedSidesThisTick.add(pos.zoneSide);
+      const queued = queueLimitExitOrder(workingBook, pos.id, 'AI_BRAIN_EXIT', liveLtp);
+      workingBook = queued.nextBook;
+      const justQueued = workingBook.pendingOrders.find(
+        (o) => o.status === 'PENDING_LIMIT' && o.positionId === pos.id && o.transactionType === 'BUY_TO_CLOSE'
+      );
+      if (justQueued) {
+        workingBook = finalizePositionExitViaLimit(
+          workingBook,
+          { ...pos, currentLtp: liveLtp, trailingSlSpot, aiLastManagedNote: mgmtNote },
+          liveLtp,
+          livePayload.spotPrice,
+          'CLOSED',
+          defendExitReason,
+          justQueued
+        );
+        events.push(`${defendExitReason} — Exited ${pos.otmStrike} ${pos.optionSide} @ ₹${roundToNseTick(liveLtp).toFixed(2)}`);
+      }
+      changed = true;
+      continue;
     }
 
     // Trigger Target Exit via STRICT LIMIT order (Option Decay Target OR 1:1 Spot Target)
@@ -1819,11 +2041,25 @@ export function evaluatePaperTradingTick(
     }
   }
 
-  // Step 3: Evaluate Final Trade Desk setups & auto-execute strictly LIMIT orders on AT_ZONE arrival
+  // Step 3: Evaluate Final Trade Desk setups & auto-execute strictly LIMIT orders ONLY during 09:25 AM – 03:00 PM IST,
+  // when previous data verifies the scenario, AND when COA Result is FULL_ALIGN OR PARTIAL_ALIGN (Soft Align — never CONFLICT/opposite).
   const candidates = buildPaperTradeCandidates(setup, livePayload, anchor924Data, workingBook, manualEsrValue);
+  const coaScenarioMatches =
+    typeof coaGate.scenarioNumber !== 'number' || coaGate.scenarioNumber === setup.scenarioNumber;
+  const coaGatePassed =
+    coaGate.aligned === true &&
+    coaGate.status !== 'CONFLICT' &&
+    coaGate.status !== 'UNDEFINED_WAIT' &&
+    coaGate.directionalBias !== 'CONFUSION' &&
+    coaScenarioMatches;
 
-  if (workingBook.autoExecute) {
+  if (workingBook.autoExecute && canExecuteNewTrade && scenarioVerified && coaGatePassed) {
     for (const c of candidates) {
+      if (coaGate.directionalBias === 'BULLISH' && c.zoneSide !== 'SUPPORT') continue;
+      if (coaGate.directionalBias === 'BEARISH' && c.zoneSide !== 'RESISTANCE') continue;
+      if (c.zoneSide === 'SUPPORT' && coaGate.newsBlockedSupport) continue;
+      if (c.zoneSide === 'RESISTANCE' && coaGate.newsBlockedResistance) continue;
+
       const crossedTrigger =
         typeof prevSpotPrice === 'number' &&
         (c.zoneSide === 'SUPPORT'
@@ -1852,7 +2088,15 @@ export function evaluatePaperTradingTick(
       const submitted = submitLimitOrderForCandidate(
         workingBook,
         c,
-        setup.scenarioNumber
+        setup.scenarioNumber,
+        {
+          entryReason: `${coaGate.status ?? 'ALIGNED'} · ${c.tierLabel} @ Spot ${livePayload.spotPrice.toFixed(1)} (${c.zoneSide === 'SUPPORT' ? 'S-1 EOS ↔ S' : 'R ↔ R+1 EOR'})`,
+          coa1Condition: coaGate.coa1Condition,
+          coa2Condition: coaGate.coa2Condition,
+          coaAlignmentStatus: coaGate.status,
+          newsCondition: coaGate.newsCondition,
+          historyContext: coaGate.historyContext,
+        }
       );
       workingBook = submitted.nextBook;
 

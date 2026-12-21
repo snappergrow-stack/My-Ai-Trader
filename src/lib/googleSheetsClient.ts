@@ -168,7 +168,9 @@ export interface BridgeConfigResponse {
   bridgeWritesCount: number;
   spreadsheetId: string | null;
   spreadsheetUrl: string | null;
+  bridgeSecret?: string;
   appsScriptCode: string;
+  appsScriptManifestJson: string;
   serverBaseUrl: string;
 }
 
@@ -348,7 +350,8 @@ export async function fetchBridgeConfig(token?: string | null): Promise<BridgeCo
 
 export async function connectBridgeUrl(
   bridgeUrl: string,
-  token?: string | null
+  token?: string | null,
+  bridgeSecret?: string | null
 ): Promise<{
   sheetsStatus: GoogleSheetsStatus | null;
   snapshots: SavedSnapshotDoc[];
@@ -357,7 +360,10 @@ export async function connectBridgeUrl(
   const res = await resilientFetch('/api/server/bridge', {
     method: 'POST',
     headers: authHeaders(token, true),
-    body: JSON.stringify({ bridgeUrl }),
+    body: JSON.stringify({
+      bridgeUrl,
+      ...(bridgeSecret && bridgeSecret.trim() ? { bridgeSecret: bridgeSecret.trim() } : {}),
+    }),
   });
   if (!res.ok) {
     await parseErrorResponse(res, `Failed connecting 24/7 Apps Script Bridge (HTTP ${res.status})`);
@@ -651,4 +657,30 @@ export async function deleteSheetsTradePlan(token: string | null | undefined, tr
   if (!res.ok) {
     await parseErrorResponse(res, 'Failed deleting trade plan from Google Sheet');
   }
+}
+
+export async function deleteSheetsDateData(
+  token: string | null | undefined,
+  dateKey: string
+): Promise<{
+  dateKey: string;
+  removedSnapshots: number;
+  removedQueued: number;
+  deletedTabs: string[];
+  remoteWarning?: string;
+}> {
+  const res = await resilientFetch(`/api/sheets/date-data/${encodeURIComponent(dateKey)}`, {
+    method: 'DELETE',
+    headers: authHeaders(token, false),
+  });
+  if (!res.ok) {
+    await parseErrorResponse(res, 'Failed deleting selected date data from Google Sheet');
+  }
+  return (await res.json()) as {
+    dateKey: string;
+    removedSnapshots: number;
+    removedQueued: number;
+    deletedTabs: string[];
+    remoteWarning?: string;
+  };
 }

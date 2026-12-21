@@ -188,9 +188,9 @@ export const SavedChainLogTable: React.FC<SavedChainLogTableProps> = ({
                 const typeBadge = only5mLog
                   ? '5m Log'
                   : isAnchor927
-                    ? '9:27 Anchor'
+                    ? '9:25 Anchor'
                     : snap.hasChainData
-                      ? '15m Chain'
+                      ? '5m Chain'
                       : '5m Log';
 
                 const tabLabel = snap.sheetTabName || (snap.dateIst ? `${snap.dateIst}_Log_5m` : 'Today');

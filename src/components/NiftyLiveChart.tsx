@@ -34,7 +34,13 @@ import {
   computeSupertrend,
   type ChartOhlcCandle,
 } from '../lib/chartStudies';
-import { INDEX_CONFIG, type LtpAnalysisResult } from '../lib/ltpEngine';
+import {
+  computeCalibratedStrikeDiversion,
+  computeDiversion,
+  INDEX_CONFIG,
+  type LtpAnalysisResult,
+} from '../lib/ltpEngine';
+import type { CoaAlignmentResult } from '../lib/coaAlignmentEngine';
 
 export type NiftyChartInterval = '1m' | '3m' | '5m' | '10m' | '15m' | '30m' | '1h' | '1d';
 export type ChartDisplayStyle = 'candle' | 'hollow' | 'heikin_ashi' | 'ohlc_bar' | 'mountain' | 'line';
@@ -74,6 +80,7 @@ interface NiftyChartResponse {
 
 interface NiftyLiveChartProps {
   analysis: LtpAnalysisResult;
+  coaResult?: CoaAlignmentResult | null;
   spotChange?: number;
   locking924?: boolean;
   onLock924?: () => void;
@@ -86,6 +93,44 @@ interface ViewportState {
 
 const MIN_VISIBLE_CANDLES = 6;
 const DRAWINGS_STORAGE_KEY = 'my_ai_trader_nifty_chart_drawings_v1';
+const VIEW_STORAGE_KEY = 'my_ai_trader_nifty_chart_view_v1';
+
+interface SavedChartViewState {
+  interval: NiftyChartInterval;
+  displayStyle: ChartDisplayStyle;
+  activeOverlays: OverlayStudyId[];
+  activePanes: PaneStudyId[];
+  showDrawingRail: boolean;
+  showWttWtbLines: boolean;
+  showSrPlusMinus1: boolean;
+  showWttWtbMinus1: boolean;
+  fitEorEos: boolean;
+  expanded: boolean;
+  magnetOn: boolean;
+  viewportByInterval: Partial<Record<NiftyChartInterval, ViewportState>>;
+  yScaleByInterval: Partial<Record<NiftyChartInterval, number>>;
+  yPanByInterval: Partial<Record<NiftyChartInterval, number>>;
+}
+
+const DEFAULT_SAVED_VIEW: SavedChartViewState = {
+  interval: '5m',
+  displayStyle: 'candle',
+  activeOverlays: [],
+  activePanes: [],
+  showDrawingRail: false,
+  showWttWtbLines: true,
+  showSrPlusMinus1: false,
+  showWttWtbMinus1: false,
+  fitEorEos: true,
+  expanded: false,
+  magnetOn: true,
+  viewportByInterval: {},
+  yScaleByInterval: {},
+  yPanByInterval: {},
+};
+
+// Module-level feed cache so switching tabs restores the chart instantaneously with zero blank flash
+const chartDataCache: Partial<Record<NiftyChartInterval, NiftyChartResponse>> = {};
 
 function getPanBounds(total: number, count: number): { minStart: number; maxStart: number } {
   const minStart = -Math.min(10, Math.max(2, count * 0.22));
@@ -145,50 +190,116 @@ function loadSavedDrawings(): SavedDrawing[] {
   }
 }
 
+function loadSavedChartView(): SavedChartViewState {
+  try {
+    const raw = window.localStorage.getItem(VIEW_STORAGE_KEY);
+    if (!raw) return DEFAULT_SAVED_VIEW;
+    const parsed = JSON.parse(raw) as Partial<SavedChartViewState>;
+    const validInterval = INTERVAL_OPTIONS.some((x) => x.id === parsed.interval)
+      ? (parsed.interval as NiftyChartInterval)
+      : '5m';
+    const validStyle = DISPLAY_STYLE_OPTIONS.some((x) => x.id === parsed.displayStyle)
+      ? (parsed.displayStyle as ChartDisplayStyle)
+      : 'candle';
+    return {
+      interval: validInterval,
+      displayStyle: validStyle,
+      activeOverlays: Array.isArray(parsed.activeOverlays) ? parsed.activeOverlays : [],
+      activePanes: Array.isArray(parsed.activePanes) ? parsed.activePanes : [],
+      showDrawingRail: Boolean(parsed.showDrawingRail),
+      showWttWtbLines: parsed.showWttWtbLines !== false,
+      showSrPlusMinus1: Boolean(parsed.showSrPlusMinus1),
+      showWttWtbMinus1: Boolean(parsed.showWttWtbMinus1),
+      fitEorEos: parsed.fitEorEos !== false,
+      expanded: Boolean(parsed.expanded),
+      magnetOn: parsed.magnetOn !== false,
+      viewportByInterval:
+        parsed.viewportByInterval && typeof parsed.viewportByInterval === 'object'
+          ? parsed.viewportByInterval
+          : {},
+      yScaleByInterval:
+        parsed.yScaleByInterval && typeof parsed.yScaleByInterval === 'object'
+          ? parsed.yScaleByInterval
+          : {},
+      yPanByInterval:
+        parsed.yPanByInterval && typeof parsed.yPanByInterval === 'object'
+          ? parsed.yPanByInterval
+          : {},
+    };
+  } catch {
+    return DEFAULT_SAVED_VIEW;
+  }
+}
+
+function saveChartView(view: SavedChartViewState): void {
+  try {
+    window.localStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify(view));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
   analysis,
+  coaResult = null,
   spotChange = 0,
   locking924 = false,
   onLock924,
 }) => {
   const clipId = useId().replace(/:/g, '_');
+  const initialViewRef = useRef<SavedChartViewState | null>(null);
+  if (initialViewRef.current === null) {
+    initialViewRef.current = loadSavedChartView();
+  }
+  const savedViewRef = useRef<SavedChartViewState>(initialViewRef.current);
+  const initView = initialViewRef.current;
 
-  const [interval, setIntervalState] = useState<NiftyChartInterval>('5m');
-  const [displayStyle, setDisplayStyle] = useState<ChartDisplayStyle>('candle');
-  const [activeOverlays, setActiveOverlays] = useState<OverlayStudyId[]>([]);
-  const [activePanes, setActivePanes] = useState<PaneStudyId[]>([]);
-  const [showDrawingRail, setShowDrawingRail] = useState<boolean>(false);
+  const [interval, setIntervalState] = useState<NiftyChartInterval>(initView.interval);
+  const [displayStyle, setDisplayStyle] = useState<ChartDisplayStyle>(initView.displayStyle);
+  const [activeOverlays, setActiveOverlays] = useState<OverlayStudyId[]>(initView.activeOverlays);
+  const [activePanes, setActivePanes] = useState<PaneStudyId[]>(initView.activePanes);
+  const [showDrawingRail, setShowDrawingRail] = useState<boolean>(initView.showDrawingRail);
   const [openMenu, setOpenMenu] = useState<'options' | null>(null);
 
   // ChartIQ Drawing Tools
   const [activeTool, setActiveTool] = useState<DrawingTool>('pointer');
-  const [magnetOn, setMagnetOn] = useState<boolean>(true);
+  const [magnetOn, setMagnetOn] = useState<boolean>(initView.magnetOn);
   const [drawings, setDrawings] = useState<SavedDrawing[]>(() => loadSavedDrawings());
   const [draftAnchor, setDraftAnchor] = useState<ChartAnchorPoint | null>(null);
   const [draftPreview, setDraftPreview] = useState<ChartAnchorPoint | null>(null);
 
-  // 9:27 EOR/EOS Controls
-  const [showLiveOverlay, setShowLiveOverlay] = useState<boolean>(false);
-  const [showOuterBounds, setShowOuterBounds] = useState<boolean>(false);
-  const [fitEorEos, setFitEorEos] = useState<boolean>(true);
-  const [expanded, setExpanded] = useState<boolean>(false);
+  // Live Desk EOS/EOR & WTT/WTB Controls (calculated via EOR/EOS Calculator ESR)
+  const [showWttWtbLines, setShowWttWtbLines] = useState<boolean>(initView.showWttWtbLines);
+  const [showSrPlusMinus1, setShowSrPlusMinus1] = useState<boolean>(initView.showSrPlusMinus1);
+  const [showWttWtbMinus1, setShowWttWtbMinus1] = useState<boolean>(initView.showWttWtbMinus1);
+  const [fitEorEos, setFitEorEos] = useState<boolean>(initView.fitEorEos);
+  const [expanded, setExpanded] = useState<boolean>(initView.expanded);
 
-  const [chartData, setChartData] = useState<NiftyChartResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [chartData, setChartData] = useState<NiftyChartResponse | null>(
+    () => chartDataCache[initView.interval] ?? null
+  );
+  const [loading, setLoading] = useState<boolean>(() => !chartDataCache[initView.interval]);
   const [error, setError] = useState<string | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [candleCountdown, setCandleCountdown] = useState<string>('');
 
-  // Continuous viewport, Y scale & 2D Y pan offset
-  const [viewport, setViewport] = useState<ViewportState | null>(null);
-  const [yScaleFactor, setYScaleFactor] = useState<number>(1);
-  const [yPanOffset, setYPanOffset] = useState<number>(0);
+  // Continuous viewport, Y scale & 2D Y pan offset (restored per interval)
+  const [viewport, setViewport] = useState<ViewportState | null>(
+    () => initView.viewportByInterval[initView.interval] ?? null
+  );
+  const [yScaleFactor, setYScaleFactor] = useState<number>(
+    () => initView.yScaleByInterval[initView.interval] ?? 1
+  );
+  const [yPanOffset, setYPanOffset] = useState<number>(
+    () => initView.yPanByInterval[initView.interval] ?? 0
+  );
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [activeAxisDrag, setActiveAxisDrag] = useState<'x' | 'y' | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const prevIntervalRef = useRef<NiftyChartInterval>(initView.interval);
   const [dims, setDims] = useState<{ width: number; height: number }>({ width: 920, height: 390 });
 
   useEffect(() => {
@@ -198,6 +309,64 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
       // ignore storage errors
     }
   }, [drawings]);
+
+  // Persist user's exact chart fit, zoom, pan, interval, style, and studies across tab switches & reloads
+  useEffect(() => {
+    const prev = savedViewRef.current;
+    const viewportByInterval = { ...prev.viewportByInterval };
+    const yScaleByInterval = { ...prev.yScaleByInterval };
+    const yPanByInterval = { ...prev.yPanByInterval };
+
+    if (viewport !== null) {
+      viewportByInterval[interval] = viewport;
+    } else {
+      delete viewportByInterval[interval];
+    }
+    if (yScaleFactor !== 1) {
+      yScaleByInterval[interval] = yScaleFactor;
+    } else {
+      delete yScaleByInterval[interval];
+    }
+    if (Math.abs(yPanOffset) > 0.01) {
+      yPanByInterval[interval] = yPanOffset;
+    } else {
+      delete yPanByInterval[interval];
+    }
+
+    const next: SavedChartViewState = {
+      interval,
+      displayStyle,
+      activeOverlays,
+      activePanes,
+      showDrawingRail,
+      showWttWtbLines,
+      showSrPlusMinus1,
+      showWttWtbMinus1,
+      fitEorEos,
+      expanded,
+      magnetOn,
+      viewportByInterval,
+      yScaleByInterval,
+      yPanByInterval,
+    };
+    savedViewRef.current = next;
+    saveChartView(next);
+  }, [
+    interval,
+    displayStyle,
+    activeOverlays,
+    activePanes,
+    showDrawingRail,
+    showWttWtbLines,
+    showSrPlusMinus1,
+    showWttWtbMinus1,
+    fitEorEos,
+    expanded,
+    magnetOn,
+    viewport,
+    yScaleFactor,
+    yPanOffset,
+  ]);
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
@@ -222,22 +391,23 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     return () => ro.disconnect();
   }, [expanded]);
 
-  // Live bar-close countdown timer like ChartIQ / Kite
+  // Live bar-close countdown timer like ChartIQ / Kite (cached formatter + no-op when text unchanged)
   useEffect(() => {
     const tfCfg = INTERVAL_OPTIONS.find((x) => x.id === interval);
     if (!tfCfg || interval === '1d') {
-      setCandleCountdown('');
+      setCandleCountdown((prev) => (prev === '' ? prev : ''));
       return;
     }
+    const istFmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
     const updateTimer = () => {
-      const now = new Date();
-      const parts = new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'Asia/Kolkata',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      }).formatToParts(now);
+      if (document.hidden) return;
+      const parts = istFmt.formatToParts(new Date());
       const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
       const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
       const ss = Number(parts.find((p) => p.type === 'second')?.value ?? 0);
@@ -245,13 +415,14 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
       const openSec = 9 * 3600 + 15 * 60;
       const closeSec = 15 * 3600 + 30 * 60;
       if (totalSec < openSec || totalSec >= closeSec) {
-        setCandleCountdown('Closed');
+        setCandleCountdown((prev) => (prev === 'Closed' ? prev : 'Closed'));
         return;
       }
       const rem = tfCfg.seconds - ((totalSec - openSec) % tfCfg.seconds);
       const rMin = Math.floor(rem / 60);
       const rSec = rem % 60;
-      setCandleCountdown(`${String(rMin).padStart(2, '0')}:${String(rSec).padStart(2, '0')}`);
+      const next = `${String(rMin).padStart(2, '0')}:${String(rSec).padStart(2, '0')}`;
+      setCandleCountdown((prev) => (prev === next ? prev : next));
     };
     updateTimer();
     const id = window.setInterval(updateTimer, 1000);
@@ -266,6 +437,7 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
         throw new Error(errBody?.error || `Chart feed HTTP ${res.status}`);
       }
       const data = (await res.json()) as NiftyChartResponse;
+      chartDataCache[tf] = data;
       setChartData(data);
       setError(null);
     } catch (err) {
@@ -276,35 +448,46 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
   }, []);
 
   useEffect(() => {
-    setLoading(true);
-    setViewport(null);
-    setYScaleFactor(1);
+    const cached = chartDataCache[interval];
+    if (cached) {
+      setChartData(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
+    if (prevIntervalRef.current !== interval) {
+      prevIntervalRef.current = interval;
+      const saved = savedViewRef.current;
+      setViewport(saved.viewportByInterval[interval] ?? null);
+      setYScaleFactor(saved.yScaleByInterval[interval] ?? 1);
+      setYPanOffset(saved.yPanByInterval[interval] ?? 0);
+    }
+
     setHoverIdx(null);
     setDraftAnchor(null);
     setDraftPreview(null);
     void fetchChart(interval);
     const id = window.setInterval(() => {
-      void fetchChart(interval);
+      if (!document.hidden) void fetchChart(interval);
     }, 15_000);
     return () => window.clearInterval(id);
   }, [interval, fetchChart]);
 
-  // Patch rightmost bar with 3-second live spot price
+  // Patch rightmost bar with 3-second live spot price without allocating when unchanged
   const rawCandles = useMemo(() => {
     const raw = chartData?.candles ?? [];
-    if (raw.length === 0) return [];
-    return raw.map((c, idx) => {
-      if (idx === raw.length - 1 && analysis.spotPrice > 0 && c.dateIst === chartData?.istDate) {
-        const close = analysis.spotPrice;
-        return {
-          ...c,
-          close,
-          high: Math.max(c.high, close),
-          low: Math.min(c.low, close),
-        };
-      }
-      return c;
-    });
+    if (raw.length === 0) return raw;
+    const lastIdx = raw.length - 1;
+    const last = raw[lastIdx];
+    if (analysis.spotPrice <= 0 || last.dateIst !== chartData?.istDate) return raw;
+    const close = analysis.spotPrice;
+    const nextHigh = Math.max(last.high, close);
+    const nextLow = Math.min(last.low, close);
+    if (last.close === close && last.high === nextHigh && last.low === nextLow) return raw;
+    const next = raw.slice();
+    next[lastIdx] = { ...last, close, high: nextHigh, low: nextLow };
+    return next;
   }, [chartData, analysis.spotPrice]);
 
   // Display series (Heikin Ashi converts OHLC visually while indicators use standard OHLC as in ChartIQ)
@@ -381,18 +564,123 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     };
   }, [rawCandles, activeOverlays, activePanes, chartData?.istDate]);
 
-  // 9:27 AM IST EOR & EOS horizontal levels
+  // Silent 9:25 anchor flag (kept for Lock 9:25 button only)
   const has924Anchor = Boolean(analysis.anchor924);
-  const eor924Price = analysis.anchor924 ? analysis.anchor924.eorPrice : analysis.eorPrice;
-  const eos924Price = analysis.anchor924 ? analysis.anchor924.eosPrice : analysis.eosPrice;
-  const eor924Plus1 = analysis.anchor924 ? analysis.anchor924.eorPlus1 : analysis.eorPlus1;
-  const eos924Minus1 = analysis.anchor924 ? analysis.anchor924.eosMinus1 : analysis.eosMinus1;
-  const eorStrikeLabel = analysis.anchor924
-    ? analysis.anchor924.resistanceStrike
-    : analysis.resistance.primaryStrike;
-  const eosStrikeLabel = analysis.anchor924
-    ? analysis.anchor924.supportStrike
-    : analysis.support.primaryStrike;
+
+  // Live Desk S/R + WTT/WTB horizontal lines priced strictly via EOR/EOS Calculator ESR value
+  const liveSrLevels = useMemo(() => {
+    const step = INDEX_CONFIG[analysis.symbol].strikeStep;
+    // analysis.offsetPts927 reflects the exact Calculator ESR value (including manual overrides)
+    const esrOffset = analysis.offsetPts927 ?? analysis.anchor924?.offsetPts927 ?? null;
+
+    const calcForStrike = (strikeK: number) => {
+      if (esrOffset !== null) {
+        return computeCalibratedStrikeDiversion(strikeK, step, esrOffset);
+      }
+      const row = analysis.enrichedStrikes.find((r) => r.strike === strikeK);
+      if (row) return computeDiversion(row, step);
+      return {
+        ceDiversion: Math.round((strikeK + step * 0.45) * 100) / 100,
+        peDiversion: Math.round((strikeK - step * 0.45) * 100) / 100,
+      };
+    };
+
+    const res = analysis.resistance;
+    const resMem = coaResult?.shiftMemory?.resistance;
+    const officialResState = coaResult?.officialResistanceState ?? res.state;
+    const resistance = {
+      strike: res.primaryStrike,
+      state: officialResState,
+      eor: calcForStrike(res.primaryStrike).ceDiversion,
+      eorPlus1: calcForStrike(res.primaryStrike + step).ceDiversion,
+      eorMinus1: calcForStrike(res.primaryStrike - step).ceDiversion,
+    };
+
+    const resTargetStrike =
+      resMem?.isPostShiftResidue && resMem.originStrike !== null
+        ? resMem.originStrike
+        : res.secondaryStrike;
+    const wttRes =
+      officialResState !== 'Strong' &&
+      resTargetStrike !== null &&
+      resTargetStrike !== res.primaryStrike
+        ? {
+            state: officialResState,
+            isResidue: Boolean(resMem?.isPostShiftResidue && resMem.originStrike !== null),
+            strike: resTargetStrike,
+            pct: resMem?.isPostShiftResidue ? resMem.liveSecondaryPct : res.secondaryPct,
+            eor: calcForStrike(resTargetStrike).ceDiversion,
+          }
+        : null;
+
+    // Resistance WTB -1 EOR (only when Resistance is WTB)
+    const wtbResMinus1 =
+      wttRes && wttRes.state === 'WTB'
+        ? {
+            strike: wttRes.strike - step,
+            eor: calcForStrike(wttRes.strike - step).ceDiversion,
+          }
+        : null;
+
+    const sup = analysis.support;
+    const supMem = coaResult?.shiftMemory?.support;
+    const officialSupState = coaResult?.officialSupportState ?? sup.state;
+    const support = {
+      strike: sup.primaryStrike,
+      state: officialSupState,
+      eos: calcForStrike(sup.primaryStrike).peDiversion,
+      eosPlus1: calcForStrike(sup.primaryStrike + step).peDiversion,
+      eosMinus1: calcForStrike(sup.primaryStrike - step).peDiversion,
+    };
+
+    const supTargetStrike =
+      supMem?.isPostShiftResidue && supMem.originStrike !== null
+        ? supMem.originStrike
+        : sup.secondaryStrike;
+    const wttSup =
+      officialSupState !== 'Strong' &&
+      supTargetStrike !== null &&
+      supTargetStrike !== sup.primaryStrike
+        ? {
+            state: officialSupState,
+            isResidue: Boolean(supMem?.isPostShiftResidue && supMem.originStrike !== null),
+            strike: supTargetStrike,
+            pct: supMem?.isPostShiftResidue ? supMem.liveSecondaryPct : sup.secondaryPct,
+            eos: calcForStrike(supTargetStrike).peDiversion,
+          }
+        : null;
+
+    // Support WTT -1 EOS (only when Support is WTT)
+    const wttSupMinus1 =
+      wttSup && wttSup.state === 'WTT'
+        ? {
+            strike: wttSup.strike - step,
+            eos: calcForStrike(wttSup.strike - step).peDiversion,
+          }
+        : null;
+
+    return {
+      step,
+      esrOffset,
+      support,
+      resistance,
+      wttSup,
+      wttRes,
+      wttSupMinus1,
+      wtbResMinus1,
+    };
+  }, [
+    analysis.symbol,
+    analysis.offsetPts927,
+    analysis.anchor924?.offsetPts927,
+    analysis.enrichedStrikes,
+    analysis.resistance,
+    analysis.support,
+    coaResult?.officialResistanceState,
+    coaResult?.officialSupportState,
+    coaResult?.shiftMemory?.resistance,
+    coaResult?.shiftMemory?.support,
+  ]);
 
   // Locate 09:27 IST candle index in today's session
   const anchor924CandleIdx = useMemo(() => {
@@ -406,7 +694,7 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
       const [hh, mm] = c.timeIst.split(':').map(Number);
       if (!Number.isFinite(hh) || !Number.isFinite(mm)) continue;
       const mins = hh * 60 + mm;
-      const diff = Math.abs(mins - (9 * 60 + 27));
+      const diff = Math.abs(mins - (9 * 60 + 25));
       if (diff <= 15 && diff < bestDiff) {
         bestDiff = diff;
         bestIdx = idx;
@@ -440,8 +728,8 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
   const chartGeometry = useMemo(() => {
     const { width, height } = dims;
     const padLeft = 10;
-    const padRight = 96;
-    const padTop = 20;
+    const padRight = 108;
+    const padTop = 22;
     const padBottom = 28;
     const plotW = Math.max(120, width - padLeft - padRight);
     const plotH = Math.max(120, height - padTop - padBottom);
@@ -465,29 +753,52 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     }
 
     const candleSpan = Math.max(15, maxPrice - minPrice);
-    const notZoomedX = effectiveViewport.count >= defaultViewport.count * 0.85;
+    // Keep candles legible: only auto-fit levels reasonably close to live price action
+    const maxAutoFitDist = Math.max(110, candleSpan * 1.35);
     const includeLevel = (price: number) =>
       price > 0 &&
-      (fitEorEos
-        ? notZoomedX ||
-          (price >= minPrice - candleSpan * 0.65 && price <= maxPrice + candleSpan * 0.65)
-        : false);
+      fitEorEos &&
+      price >= minPrice - maxAutoFitDist &&
+      price <= maxPrice + maxAutoFitDist;
 
-    if (includeLevel(eor924Price)) {
-      maxPrice = Math.max(maxPrice, eor924Price);
-      minPrice = Math.min(minPrice, eor924Price);
+    if (includeLevel(liveSrLevels.resistance.eor)) {
+      maxPrice = Math.max(maxPrice, liveSrLevels.resistance.eor);
+      minPrice = Math.min(minPrice, liveSrLevels.resistance.eor);
     }
-    if (includeLevel(eos924Price)) {
-      maxPrice = Math.max(maxPrice, eos924Price);
-      minPrice = Math.min(minPrice, eos924Price);
+    if (includeLevel(liveSrLevels.support.eos)) {
+      maxPrice = Math.max(maxPrice, liveSrLevels.support.eos);
+      minPrice = Math.min(minPrice, liveSrLevels.support.eos);
     }
-    if (showLiveOverlay && has924Anchor) {
-      if (includeLevel(analysis.liveEorPrice)) maxPrice = Math.max(maxPrice, analysis.liveEorPrice);
-      if (includeLevel(analysis.liveEosPrice)) minPrice = Math.min(minPrice, analysis.liveEosPrice);
+    if (showWttWtbLines && liveSrLevels.wttRes && includeLevel(liveSrLevels.wttRes.eor)) {
+      maxPrice = Math.max(maxPrice, liveSrLevels.wttRes.eor);
+      minPrice = Math.min(minPrice, liveSrLevels.wttRes.eor);
     }
-    if (showOuterBounds) {
-      if (includeLevel(eor924Plus1)) maxPrice = Math.max(maxPrice, eor924Plus1);
-      if (includeLevel(eos924Minus1)) minPrice = Math.min(minPrice, eos924Minus1);
+    if (showWttWtbLines && liveSrLevels.wttSup && includeLevel(liveSrLevels.wttSup.eos)) {
+      maxPrice = Math.max(maxPrice, liveSrLevels.wttSup.eos);
+      minPrice = Math.min(minPrice, liveSrLevels.wttSup.eos);
+    }
+    if (showSrPlusMinus1) {
+      for (const lvl of [
+        liveSrLevels.resistance.eorPlus1,
+        liveSrLevels.resistance.eorMinus1,
+        liveSrLevels.support.eosPlus1,
+        liveSrLevels.support.eosMinus1,
+      ]) {
+        if (includeLevel(lvl)) {
+          maxPrice = Math.max(maxPrice, lvl);
+          minPrice = Math.min(minPrice, lvl);
+        }
+      }
+    }
+    if (showWttWtbMinus1) {
+      if (liveSrLevels.wtbResMinus1 && includeLevel(liveSrLevels.wtbResMinus1.eor)) {
+        maxPrice = Math.max(maxPrice, liveSrLevels.wtbResMinus1.eor);
+        minPrice = Math.min(minPrice, liveSrLevels.wtbResMinus1.eor);
+      }
+      if (liveSrLevels.wttSupMinus1 && includeLevel(liveSrLevels.wttSupMinus1.eos)) {
+        maxPrice = Math.max(maxPrice, liveSrLevels.wttSupMinus1.eos);
+        minPrice = Math.min(minPrice, liveSrLevels.wttSupMinus1.eos);
+      }
     }
 
     const baseSpan = Math.max(18, maxPrice - minPrice);
@@ -506,8 +817,8 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     const xToIndex = (x: number) =>
       clamp(Math.floor(effectiveViewport.start + (x - padLeft) / stepX), 0, Math.max(0, displayCandles.length - 1));
 
-    const strikeStep = INDEX_CONFIG[analysis.symbol].strikeStep;
-    const esrOffset = analysis.anchor924?.offsetPts927 ?? analysis.offsetPts927 ?? 0;
+    const strikeStep = liveSrLevels.step;
+    const esrOffset = liveSrLevels.esrOffset ?? 0;
     const gridTicks: number[] = [];
     const minM = Math.ceil((yMin - esrOffset) / strikeStep);
     const maxM = Math.floor((yMax - esrOffset) / strikeStep);
@@ -525,7 +836,7 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
 
     const xTicks: { idx: number; label: string }[] = [];
     if (visibleSlice.length > 0) {
-      const targetTicks = Math.min(6, visibleSlice.length);
+      const targetTicks = Math.max(2, Math.min(6, Math.floor(plotW / 54), visibleSlice.length));
       for (let t = 0; t < targetTicks; t++) {
         const localIdx =
           targetTicks === 1
@@ -569,17 +880,10 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     studies.bb,
     analysis.symbol,
     analysis.spotPrice,
-    analysis.liveEorPrice,
-    analysis.liveEosPrice,
-    analysis.offsetPts927,
-    analysis.anchor924?.offsetPts927,
-    eor924Price,
-    eos924Price,
-    eor924Plus1,
-    eos924Minus1,
-    has924Anchor,
-    showLiveOverlay,
-    showOuterBounds,
+    liveSrLevels,
+    showWttWtbLines,
+    showSrPlusMinus1,
+    showWttWtbMinus1,
     fitEorEos,
     yScaleFactor,
     yPanOffset,
@@ -661,7 +965,22 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     setYScaleFactor(1);
     setYPanOffset(0);
     setHoverIdx(null);
-  }, []);
+    const prev = savedViewRef.current;
+    const viewportByInterval = { ...prev.viewportByInterval };
+    const yScaleByInterval = { ...prev.yScaleByInterval };
+    const yPanByInterval = { ...prev.yPanByInterval };
+    delete viewportByInterval[interval];
+    delete yScaleByInterval[interval];
+    delete yPanByInterval[interval];
+    const next: SavedChartViewState = {
+      ...prev,
+      viewportByInterval,
+      yScaleByInterval,
+      yPanByInterval,
+    };
+    savedViewRef.current = next;
+    saveChartView(next);
+  }, [interval]);
 
   const handlePlaceDrawingPoint = useCallback(
     (pt: ChartAnchorPoint) => {
@@ -1112,8 +1431,8 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
       : Math.max(0, displayCandles.length - 1);
   const activeCandle = displayCandles[activeIdx] ?? null;
 
-  const distToEor = eor924Price - analysis.spotPrice;
-  const distToEos = analysis.spotPrice - eos924Price;
+  const distToEor = liveSrLevels.resistance.eor - analysis.spotPrice;
+  const distToEos = analysis.spotPrice - liveSrLevels.support.eos;
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (isDragging || displayCandles.length === 0 || e.pointerType === 'touch') return;
@@ -1204,8 +1523,8 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
       studies.ema9[i] != null ? studies.ema9[i]!.toFixed(2) : '',
       studies.ema20[i] != null ? studies.ema20[i]!.toFixed(2) : '',
       studies.rsi[i] != null ? studies.rsi[i]!.toFixed(2) : '',
-      eor924Price.toFixed(2),
-      eos924Price.toFixed(2),
+      liveSrLevels.resistance.eor.toFixed(2),
+      liveSrLevels.support.eos.toFixed(2),
     ]);
     const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -1229,17 +1548,28 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     );
   };
 
-  const eorY = chartGeometry.priceToY(eor924Price);
-  const eosY = chartGeometry.priceToY(eos924Price);
+  const liveRes = liveSrLevels.resistance;
+  const liveSup = liveSrLevels.support;
+  const wttRes = liveSrLevels.wttRes;
+  const wttSup = liveSrLevels.wttSup;
+
+  const eorY = chartGeometry.priceToY(liveRes.eor);
+  const eosY = chartGeometry.priceToY(liveSup.eos);
   const spotY = chartGeometry.priceToY(analysis.spotPrice);
-  const liveEorY = chartGeometry.priceToY(analysis.liveEorPrice);
-  const liveEosY = chartGeometry.priceToY(analysis.liveEosPrice);
-  const eorPlus1Y = chartGeometry.priceToY(eor924Plus1);
-  const eosMinus1Y = chartGeometry.priceToY(eos924Minus1);
+  const wttResEorY = wttRes ? chartGeometry.priceToY(wttRes.eor) : -999;
+  const wttSupEosY = wttSup ? chartGeometry.priceToY(wttSup.eos) : -999;
 
   const plotBottom = chartGeometry.padTop + chartGeometry.plotH;
   const eorVisible = eorY >= chartGeometry.padTop - 4 && eorY <= plotBottom + 4;
   const eosVisible = eosY >= chartGeometry.padTop - 4 && eosY <= plotBottom + 4;
+  const wttResVisible =
+    Boolean(showWttWtbLines && wttRes) &&
+    wttResEorY >= chartGeometry.padTop - 4 &&
+    wttResEorY <= plotBottom + 4;
+  const wttSupVisible =
+    Boolean(showWttWtbLines && wttSup) &&
+    wttSupEosY >= chartGeometry.padTop - 4 &&
+    wttSupEosY <= plotBottom + 4;
 
   // Prevent right-axis price tags from overlapping
   const rightAxisTags = useMemo(() => {
@@ -1264,7 +1594,7 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
       rawTags.push({
         id: 'eor',
         rawY: eorY,
-        label: `9:27 EOR ${eor924Price.toFixed(1)}`,
+        label: `EOR ${liveRes.eor.toFixed(1)}`,
         bg: '#f59e0b',
         fg: '#0b0f17',
       });
@@ -1273,19 +1603,78 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
       rawTags.push({
         id: 'eos',
         rawY: eosY,
-        label: `9:27 EOS ${eos924Price.toFixed(1)}`,
+        label: `EOS ${liveSup.eos.toFixed(1)}`,
         bg: '#38bdf8',
         fg: '#0b0f17',
       });
     }
+    if (wttResVisible && wttRes && (!eorVisible || Math.abs(wttResEorY - eorY) > 6)) {
+      rawTags.push({
+        id: 'wtt-res-eor',
+        rawY: wttResEorY,
+        label: `${wttRes.state} ${wttRes.eor.toFixed(1)}`,
+        bg: '#e879f9',
+        fg: '#0b0f17',
+      });
+    }
+    if (wttSupVisible && wttSup && (!eosVisible || Math.abs(wttSupEosY - eosY) > 6)) {
+      rawTags.push({
+        id: 'wtt-sup-eos',
+        rawY: wttSupEosY,
+        label: `${wttSup.state} ${wttSup.eos.toFixed(1)}`,
+        bg: '#2dd4bf',
+        fg: '#0b0f17',
+      });
+    }
+
+    const pushOptionalTag = (
+      id: string,
+      price: number,
+      label: string,
+      bg: string,
+      fg: string
+    ) => {
+      const ty = chartGeometry.priceToY(price);
+      if (ty < chartGeometry.padTop - 4 || ty > plotBottom + 4) return;
+      if (rawTags.some((t) => Math.abs(t.rawY - ty) < 4)) return;
+      rawTags.push({ id, rawY: ty, label, bg, fg });
+    };
+
+    if (showSrPlusMinus1) {
+      pushOptionalTag('r-plus1', liveRes.eorPlus1, `R+1 ${liveRes.eorPlus1.toFixed(1)}`, '#fb923c', '#0b0f17');
+      pushOptionalTag('r-minus1', liveRes.eorMinus1, `R-1 ${liveRes.eorMinus1.toFixed(1)}`, '#fcd34d', '#0b0f17');
+      pushOptionalTag('s-plus1', liveSup.eosPlus1, `S+1 ${liveSup.eosPlus1.toFixed(1)}`, '#60a5fa', '#0b0f17');
+      pushOptionalTag('s-minus1', liveSup.eosMinus1, `S-1 ${liveSup.eosMinus1.toFixed(1)}`, '#7dd3fc', '#0b0f17');
+    }
+    if (showWttWtbMinus1) {
+      if (liveSrLevels.wtbResMinus1) {
+        pushOptionalTag(
+          'r-wtb-minus1',
+          liveSrLevels.wtbResMinus1.eor,
+          `WTB-1 ${liveSrLevels.wtbResMinus1.eor.toFixed(1)}`,
+          '#f0abfc',
+          '#0b0f17'
+        );
+      }
+      if (liveSrLevels.wttSupMinus1) {
+        pushOptionalTag(
+          's-wtt-minus1',
+          liveSrLevels.wttSupMinus1.eos,
+          `WTT-1 ${liveSrLevels.wttSupMinus1.eos.toFixed(1)}`,
+          '#5eead4',
+          '#0b0f17'
+        );
+      }
+    }
 
     rawTags.sort((a, b) => a.rawY - b.rawY);
+    const minGap = rawTags.length > 5 ? 16 : 19;
     const placed: Array<(typeof rawTags)[number] & { y: number }> = [];
     for (const tag of rawTags) {
       let y = clamp(tag.rawY, chartGeometry.padTop + 9, plotBottom - 9);
       for (const prev of placed) {
-        if (Math.abs(y - prev.y) < 19) {
-          y = prev.y + 19;
+        if (Math.abs(y - prev.y) < minGap) {
+          y = prev.y + minGap;
         }
       }
       placed.push({ ...tag, y });
@@ -1297,12 +1686,26 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
     eosY,
     eorVisible,
     eosVisible,
-    eor924Price,
-    eos924Price,
+    liveRes.eor,
+    liveRes.eorPlus1,
+    liveRes.eorMinus1,
+    liveSup.eos,
+    liveSup.eosPlus1,
+    liveSup.eosMinus1,
+    wttRes,
+    wttSup,
+    wttResVisible,
+    wttSupVisible,
+    wttResEorY,
+    wttSupEosY,
+    showSrPlusMinus1,
+    showWttWtbMinus1,
+    liveSrLevels.wtbResMinus1,
+    liveSrLevels.wttSupMinus1,
     analysis.spotPrice,
     spotChange,
     candleCountdown,
-    chartGeometry.padTop,
+    chartGeometry,
     plotBottom,
   ]);
 
@@ -1338,7 +1741,9 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           {/* Periodicity / Timeframe Buttons */}
           <div className="flex items-center gap-0.5 p-0.5 bg-[#0B0F17] border border-slate-800 rounded-md overflow-x-auto max-w-full">
-            {INTERVAL_OPTIONS.map((opt) => (
+            {INTERVAL_OPTIONS.filter(
+              (opt) => opt.id === '5m' || opt.id === '10m' || opt.id === '15m'
+            ).map((opt) => (
               <button
                 key={opt.id}
                 type="button"
@@ -1354,19 +1759,6 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowOuterBounds((s) => !s)}
-            className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
-              showOuterBounds
-                ? 'bg-slate-800 border-slate-600 text-slate-100'
-                : 'bg-[#0B0F17] border-slate-800 text-slate-400 hover:text-slate-200'
-            }`}
-            title="Show EOR+1 & EOS-1 outer bounds"
-          >
-            EOS-1/EOR+1
-          </button>
-
           {!has924Anchor && onLock924 && (
             <button
               type="button"
@@ -1375,9 +1767,41 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
               className="px-2.5 py-1 text-xs font-medium bg-[#182234] hover:bg-slate-700 text-amber-200 border border-amber-500/40 rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
               <Lock className="w-3 h-3 text-amber-400" />
-              {locking924 ? 'Locking...' : 'Lock 9:27'}
+              {locking924 ? 'Locking...' : 'Lock 9:25'}
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setShowSrPlusMinus1((s) => !s)}
+            className={`px-2 py-1 text-[11px] font-mono font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+              showSrPlusMinus1
+                ? 'bg-amber-500/20 border-amber-500/55 text-amber-200'
+                : 'bg-[#0B0F17] border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Show Support & Resistance EOS/EOR +1 / -1 lines (Calculator ESR)"
+          >
+            S/R ±1
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowWttWtbMinus1((s) => !s)}
+            className={`px-2 py-1 text-[11px] font-mono font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1 ${
+              showWttWtbMinus1
+                ? 'bg-fuchsia-500/20 border-fuchsia-500/55 text-fuchsia-200'
+                : 'bg-[#0B0F17] border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Show Support WTT EOS-1 / Resistance WTB EOR-1 (Calculator ESR)"
+          >
+            <span>WTT/WTB -1</span>
+            {(liveSrLevels.wttSupMinus1 || liveSrLevels.wtbResMinus1) && (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-fuchsia-400"
+                aria-hidden="true"
+              />
+            )}
+          </button>
 
           {isZoomed && (
             <button
@@ -1427,23 +1851,21 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                   onClick={() => setFitEorEos((s) => !s)}
                   className="w-full text-left px-3 py-1.5 text-xs flex items-center justify-between text-slate-200 hover:bg-slate-800 cursor-pointer"
                 >
-                  <span>Auto-Fit 9:27 EOR/EOS</span>
+                  <span>Auto-Fit Live EOS/EOR</span>
                   <span className={fitEorEos ? 'text-emerald-400 font-semibold' : 'text-slate-500'}>
                     {fitEorEos ? 'ON' : 'Off'}
                   </span>
                 </button>
-                {has924Anchor && (
-                  <button
-                    type="button"
-                    onClick={() => setShowLiveOverlay((s) => !s)}
-                    className="w-full text-left px-3 py-1.5 text-xs flex items-center justify-between text-slate-200 hover:bg-slate-800 cursor-pointer"
-                  >
-                    <span>Live EOR/EOS Overlay</span>
-                    <span className={showLiveOverlay ? 'text-emerald-400 font-semibold' : 'text-slate-500'}>
-                      {showLiveOverlay ? 'ON' : 'Off'}
-                    </span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setShowWttWtbLines((s) => !s)}
+                  className="w-full text-left px-3 py-1.5 text-xs flex items-center justify-between text-slate-200 hover:bg-slate-800 cursor-pointer"
+                >
+                  <span>WTT/WTB EOS/EOR Lines</span>
+                  <span className={showWttWtbLines ? 'text-fuchsia-300 font-semibold' : 'text-slate-500'}>
+                    {showWttWtbLines ? 'ON' : 'Off'}
+                  </span>
+                </button>
                 <div className="px-3 py-1.5 flex items-center gap-1.5">
                   <button
                     type="button"
@@ -1566,35 +1988,22 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
         </div>
       </div>
 
-      {/* Clean 9:27 EOR/EOS HUD Strip (inspect OHLC appears cleanly on hover only) */}
+      {/* Minimal ESR & Hover OHLC Strip */}
+      {((liveSrLevels.esrOffset !== null) || (hoverIdx !== null && activeCandle)) && (
       <div className="px-4 py-1.5 border-b border-slate-800/70 bg-[#0D131D] flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-          <div className="inline-flex items-center gap-1.5">
-            <span className="inline-block w-3.5 h-0.5 bg-amber-400" aria-hidden="true" />
-            <span className="text-amber-300 font-semibold">
-              {has924Anchor ? '9:27 EOR' : '9:27 EOR (Live)'} {eor924Price.toFixed(1)}
-            </span>
-          </div>
-
-          <div className="inline-flex items-center gap-1.5">
-            <span className="inline-block w-3.5 h-0.5 bg-sky-400" aria-hidden="true" />
-            <span className="text-sky-300 font-semibold">
-              {has924Anchor ? '9:27 EOS' : '9:27 EOS (Live)'} {eos924Price.toFixed(1)}
-            </span>
-          </div>
-
-          {(analysis.anchor924 || analysis.offsetPts927 !== null) && (
+          {liveSrLevels.esrOffset !== null && (
             <span className="text-[11px] text-slate-400">
-              ESR VALUE{' '}
+              ESR VALUE (Calc){' '}
               <strong
                 className={
-                  (analysis.anchor924?.offsetPts927 ?? analysis.offsetPts927 ?? 0) >= 0
+                  liveSrLevels.esrOffset >= 0
                     ? 'text-emerald-300'
                     : 'text-rose-300'
                 }
               >
-                {(analysis.anchor924?.offsetPts927 ?? analysis.offsetPts927 ?? 0) >= 0 ? '+' : ''}
-                {(analysis.anchor924?.offsetPts927 ?? analysis.offsetPts927 ?? 0).toFixed(1)}
+                {liveSrLevels.esrOffset >= 0 ? '+' : ''}
+                {liveSrLevels.esrOffset.toFixed(1)}
               </strong>
             </span>
           )}
@@ -1616,6 +2025,7 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Main Chart Body: Optional Left Drawing Rail + Main Price SVG + Optional Lower Panes */}
       <div className="flex bg-[#0B0F17]">
@@ -1796,38 +2206,22 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                   </linearGradient>
                 </defs>
 
-                {/* Calculated EOR / EOS Horizontal Grid Lines & Right Scale Labels */}
+                {/* Right Y-Axis Price Scale Labels (no cluttering horizontal grid lines across plot) */}
                 {chartGeometry.gridTicks.map((tickPrice, i) => {
                   const y = chartGeometry.priceToY(tickPrice);
-                  const isSolidEorOrEos =
-                    Math.abs(tickPrice - eor924Price) < 0.4 || Math.abs(tickPrice - eos924Price) < 0.4;
                   const collidesWithTag = rightAxisTags.some((tag) => Math.abs(y - tag.y) < 13);
+                  if (collidesWithTag) return null;
                   return (
-                    <g key={`grid-${i}-${tickPrice}`}>
-                      {!isSolidEorOrEos && (
-                        <line
-                          x1={chartGeometry.padLeft}
-                          x2={chartGeometry.padLeft + chartGeometry.plotW}
-                          y1={y}
-                          y2={y}
-                          stroke="#334155"
-                          strokeOpacity="0.65"
-                          strokeWidth="1"
-                          strokeDasharray="3 4"
-                        />
-                      )}
-                      {!collidesWithTag && (
-                        <text
-                          x={chartGeometry.padLeft + chartGeometry.plotW + 8}
-                          y={y + 3.5}
-                          fill="#94a3b8"
-                          fontSize="10"
-                          fontFamily="JetBrains Mono, monospace"
-                        >
-                          {tickPrice.toFixed(1)}
-                        </text>
-                      )}
-                    </g>
+                    <text
+                      key={`grid-${i}-${tickPrice}`}
+                      x={chartGeometry.padLeft + chartGeometry.plotW + 8}
+                      y={y + 3.5}
+                      fill="#94a3b8"
+                      fontSize="10"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {tickPrice.toFixed(1)}
+                    </text>
                   );
                 })}
 
@@ -1862,13 +2256,13 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                           chartGeometry.padLeft + 4,
                           chartGeometry.padLeft + chartGeometry.plotW - 72
                         )}
-                        y={chartGeometry.padTop + 11}
+                        y={plotBottom - 7}
                         fill="#fbbf24"
                         fontSize="10"
                         fontFamily="JetBrains Mono, monospace"
                         fontWeight="600"
                       >
-                        09:27 IST
+                        09:25 IST
                       </text>
                     </g>
                   )}
@@ -1916,63 +2310,14 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                     </g>
                   )}
 
-                  {/* Outer EOR+1 / EOS-1 Bounds */}
-                  {showOuterBounds && eor924Plus1 > 0 && (
-                    <g>
-                      <line
-                        x1={chartGeometry.padLeft}
-                        x2={chartGeometry.padLeft + chartGeometry.plotW}
-                        y1={eorPlus1Y}
-                        y2={eorPlus1Y}
-                        stroke="#fb7185"
-                        strokeOpacity="0.65"
-                        strokeWidth="1"
-                        strokeDasharray="3 4"
-                      />
-                      <text
-                        x={chartGeometry.padLeft + 6}
-                        y={Math.max(chartGeometry.padTop + 11, eorPlus1Y - 4)}
-                        fill="#fda4af"
-                        fontSize="10"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        EOR+1 ({eor924Plus1.toFixed(1)})
-                      </text>
-                    </g>
-                  )}
-
-                  {showOuterBounds && eos924Minus1 > 0 && (
-                    <g>
-                      <line
-                        x1={chartGeometry.padLeft}
-                        x2={chartGeometry.padLeft + chartGeometry.plotW}
-                        y1={eosMinus1Y}
-                        y2={eosMinus1Y}
-                        stroke="#34d399"
-                        strokeOpacity="0.65"
-                        strokeWidth="1"
-                        strokeDasharray="3 4"
-                      />
-                      <text
-                        x={chartGeometry.padLeft + 6}
-                        y={Math.min(plotBottom - 5, eosMinus1Y + 12)}
-                        fill="#6ee7b7"
-                        fontSize="10"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        EOS-1 ({eos924Minus1.toFixed(1)})
-                      </text>
-                    </g>
-                  )}
-
-                  {/* 9:27 EOR & EOS Zones + Solid Horizontal Lines */}
+                  {/* Live Desk Horizontal Lines — strictly Support, Resistance & active WTT/WTB using Calculator ESR */}
                   {eorVisible && (
                     <g>
                       <rect
                         x={chartGeometry.padLeft}
-                        y={Math.max(chartGeometry.padTop, eorY - 5)}
+                        y={Math.max(chartGeometry.padTop, eorY - 4)}
                         width={chartGeometry.plotW}
-                        height={10}
+                        height={8}
                         fill="#f59e0b"
                         fillOpacity="0.08"
                       />
@@ -1982,18 +2327,36 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                         y1={eorY}
                         y2={eorY}
                         stroke="#f59e0b"
-                        strokeWidth="2"
+                        strokeWidth="1.8"
                       />
-                      <text
-                        x={chartGeometry.padLeft + 6}
-                        y={Math.max(chartGeometry.padTop + 12, eorY - 6)}
-                        fill="#fbbf24"
-                        fontSize="10.5"
-                        fontWeight="700"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        {has924Anchor ? '9:27 EOR' : '9:27 EOR (Live)'} · {eor924Price.toFixed(1)} (Res {eorStrikeLabel})
-                      </text>
+                      {(() => {
+                        const label = `R ${liveRes.strike} ${liveRes.state}`;
+                        const ly = Math.max(chartGeometry.padTop + 12, eorY - 6);
+                        const boxW = label.length * 6.0 + 10;
+                        return (
+                          <g>
+                            <rect
+                              x={chartGeometry.padLeft + 3}
+                              y={ly - 10}
+                              width={boxW}
+                              height={13}
+                              rx={2}
+                              fill="#0b0f17"
+                              fillOpacity="0.86"
+                            />
+                            <text
+                              x={chartGeometry.padLeft + 7}
+                              y={ly}
+                              fill="#fbbf24"
+                              fontSize="10"
+                              fontWeight="700"
+                              fontFamily="JetBrains Mono, monospace"
+                            >
+                              {label}
+                            </text>
+                          </g>
+                        );
+                      })()}
                     </g>
                   )}
 
@@ -2001,9 +2364,9 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                     <g>
                       <rect
                         x={chartGeometry.padLeft}
-                        y={Math.max(chartGeometry.padTop, eosY - 5)}
+                        y={Math.max(chartGeometry.padTop, eosY - 4)}
                         width={chartGeometry.plotW}
-                        height={10}
+                        height={8}
                         fill="#38bdf8"
                         fillOpacity="0.08"
                       />
@@ -2013,44 +2376,216 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                         y1={eosY}
                         y2={eosY}
                         stroke="#38bdf8"
-                        strokeWidth="2"
+                        strokeWidth="1.8"
                       />
-                      <text
-                        x={chartGeometry.padLeft + 6}
-                        y={Math.min(plotBottom - 6, eosY + 14)}
-                        fill="#7dd3fc"
-                        fontSize="10.5"
-                        fontWeight="700"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        {has924Anchor ? '9:27 EOS' : '9:27 EOS (Live)'} · {eos924Price.toFixed(1)} (Sup {eosStrikeLabel})
-                      </text>
+                      {(() => {
+                        const label = `S ${liveSup.strike} ${liveSup.state}`;
+                        const ly = Math.min(plotBottom - 6, eosY + 14);
+                        const boxW = label.length * 6.0 + 10;
+                        return (
+                          <g>
+                            <rect
+                              x={chartGeometry.padLeft + 3}
+                              y={ly - 10}
+                              width={boxW}
+                              height={13}
+                              rx={2}
+                              fill="#0b0f17"
+                              fillOpacity="0.86"
+                            />
+                            <text
+                              x={chartGeometry.padLeft + 7}
+                              y={ly}
+                              fill="#7dd3fc"
+                              fontSize="10"
+                              fontWeight="700"
+                              fontFamily="JetBrains Mono, monospace"
+                            >
+                              {label}
+                            </text>
+                          </g>
+                        );
+                      })()}
                     </g>
                   )}
 
-                  {/* Optional Live Shifted EOR / EOS Comparison Lines */}
-                  {showLiveOverlay && has924Anchor && (
+                  {wttResVisible && wttRes && (
                     <g>
-                      <line
-                        x1={chartGeometry.padLeft}
-                        x2={chartGeometry.padLeft + chartGeometry.plotW}
-                        y1={liveEorY}
-                        y2={liveEorY}
-                        stroke="#fb923c"
-                        strokeOpacity="0.7"
-                        strokeWidth="1.2"
-                        strokeDasharray="5 4"
+                      <rect
+                        x={chartGeometry.padLeft}
+                        y={Math.max(chartGeometry.padTop, wttResEorY - 4)}
+                        width={chartGeometry.plotW}
+                        height={8}
+                        fill="#e879f9"
+                        fillOpacity="0.07"
                       />
                       <line
                         x1={chartGeometry.padLeft}
                         x2={chartGeometry.padLeft + chartGeometry.plotW}
-                        y1={liveEosY}
-                        y2={liveEosY}
+                        y1={wttResEorY}
+                        y2={wttResEorY}
+                        stroke="#e879f9"
+                        strokeWidth="1.6"
+                        strokeDasharray="7 3"
+                      />
+                      {(() => {
+                        const label = wttRes.isResidue
+                          ? `R ${wttRes.state} ← ${wttRes.strike} (${wttRes.pct.toFixed(1)}% fade)`
+                          : `R ${wttRes.state} → ${wttRes.strike} (${wttRes.pct.toFixed(1)}%)`;
+                        const nearEor = eorVisible && Math.abs(wttResEorY - eorY) < 16;
+                        const ly = nearEor
+                          ? Math.min(plotBottom - 6, wttResEorY + 14)
+                          : Math.max(chartGeometry.padTop + 12, wttResEorY - 6);
+                        const boxW = label.length * 5.8 + 10;
+                        return (
+                          <g>
+                            <rect
+                              x={chartGeometry.padLeft + 3}
+                              y={ly - 10}
+                              width={boxW}
+                              height={13}
+                              rx={2}
+                              fill="#0b0f17"
+                              fillOpacity="0.86"
+                            />
+                            <text
+                              x={chartGeometry.padLeft + 7}
+                              y={ly}
+                              fill="#f0abfc"
+                              fontSize="9.8"
+                              fontWeight="700"
+                              fontFamily="JetBrains Mono, monospace"
+                            >
+                              {label}
+                            </text>
+                          </g>
+                        );
+                      })()}
+                    </g>
+                  )}
+
+                  {wttSupVisible && wttSup && (
+                    <g>
+                      <rect
+                        x={chartGeometry.padLeft}
+                        y={Math.max(chartGeometry.padTop, wttSupEosY - 4)}
+                        width={chartGeometry.plotW}
+                        height={8}
+                        fill="#2dd4bf"
+                        fillOpacity="0.07"
+                      />
+                      <line
+                        x1={chartGeometry.padLeft}
+                        x2={chartGeometry.padLeft + chartGeometry.plotW}
+                        y1={wttSupEosY}
+                        y2={wttSupEosY}
                         stroke="#2dd4bf"
-                        strokeOpacity="0.7"
-                        strokeWidth="1.2"
-                        strokeDasharray="5 4"
+                        strokeWidth="1.6"
+                        strokeDasharray="7 3"
                       />
+                      {(() => {
+                        const label = wttSup.isResidue
+                          ? `S ${wttSup.state} ← ${wttSup.strike} (${wttSup.pct.toFixed(1)}% fade)`
+                          : `S ${wttSup.state} → ${wttSup.strike} (${wttSup.pct.toFixed(1)}%)`;
+                        const nearEos = eosVisible && Math.abs(wttSupEosY - eosY) < 16;
+                        const ly = nearEos
+                          ? Math.max(chartGeometry.padTop + 12, wttSupEosY - 6)
+                          : Math.min(plotBottom - 6, wttSupEosY + 14);
+                        const boxW = label.length * 5.8 + 10;
+                        return (
+                          <g>
+                            <rect
+                              x={chartGeometry.padLeft + 3}
+                              y={ly - 10}
+                              width={boxW}
+                              height={13}
+                              rx={2}
+                              fill="#0b0f17"
+                              fillOpacity="0.86"
+                            />
+                            <text
+                              x={chartGeometry.padLeft + 7}
+                              y={ly}
+                              fill="#5eead4"
+                              fontSize="9.8"
+                              fontWeight="700"
+                              fontFamily="JetBrains Mono, monospace"
+                            >
+                              {label}
+                            </text>
+                          </g>
+                        );
+                      })()}
+                    </g>
+                  )}
+
+                  {/* Optional Support & Resistance EOS/EOR +1 / -1 Lines (labels shown cleanly on right Y-axis) */}
+                  {showSrPlusMinus1 && (
+                    <g>
+                      {(
+                        [
+                          { key: 'r-plus1', price: liveRes.eorPlus1, stroke: '#fb923c' },
+                          { key: 'r-minus1', price: liveRes.eorMinus1, stroke: '#f59e0b' },
+                          { key: 's-plus1', price: liveSup.eosPlus1, stroke: '#60a5fa' },
+                          { key: 's-minus1', price: liveSup.eosMinus1, stroke: '#38bdf8' },
+                        ] as const
+                      ).map((lvl) => {
+                        const y = chartGeometry.priceToY(lvl.price);
+                        if (y < chartGeometry.padTop - 4 || y > plotBottom + 4) return null;
+                        return (
+                          <line
+                            key={lvl.key}
+                            x1={chartGeometry.padLeft}
+                            x2={chartGeometry.padLeft + chartGeometry.plotW}
+                            y1={y}
+                            y2={y}
+                            stroke={lvl.stroke}
+                            strokeOpacity="0.72"
+                            strokeWidth="1.2"
+                            strokeDasharray="4 4"
+                          />
+                        );
+                      })}
+                    </g>
+                  )}
+
+                  {/* Optional Support WTT EOS-1 & Resistance WTB EOR-1 Lines (labels shown cleanly on right Y-axis) */}
+                  {showWttWtbMinus1 && (
+                    <g>
+                      {liveSrLevels.wtbResMinus1 && (() => {
+                        const y = chartGeometry.priceToY(liveSrLevels.wtbResMinus1.eor);
+                        if (y < chartGeometry.padTop - 4 || y > plotBottom + 4) return null;
+                        return (
+                          <line
+                            key="r-wtb-minus1"
+                            x1={chartGeometry.padLeft}
+                            x2={chartGeometry.padLeft + chartGeometry.plotW}
+                            y1={y}
+                            y2={y}
+                            stroke="#e879f9"
+                            strokeOpacity="0.82"
+                            strokeWidth="1.35"
+                            strokeDasharray="3 3"
+                          />
+                        );
+                      })()}
+                      {liveSrLevels.wttSupMinus1 && (() => {
+                        const y = chartGeometry.priceToY(liveSrLevels.wttSupMinus1.eos);
+                        if (y < chartGeometry.padTop - 4 || y > plotBottom + 4) return null;
+                        return (
+                          <line
+                            key="s-wtt-minus1"
+                            x1={chartGeometry.padLeft}
+                            x2={chartGeometry.padLeft + chartGeometry.plotW}
+                            y1={y}
+                            y2={y}
+                            stroke="#2dd4bf"
+                            strokeOpacity="0.82"
+                            strokeWidth="1.35"
+                            strokeDasharray="3 3"
+                          />
+                        );
+                      })()}
                     </g>
                   )}
 
@@ -2417,7 +2952,7 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                     strokeDasharray="2 3"
                   />
 
-                  {/* Edge indicators if deeply zoomed past EOR or EOS */}
+                  {/* Edge indicators if deeply zoomed past Live Desk EOR/EOS or WTT/WTB */}
                   {!eorVisible && (
                     <text
                       x={chartGeometry.padLeft + 6}
@@ -2427,7 +2962,7 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                       fontWeight="600"
                       fontFamily="JetBrains Mono, monospace"
                     >
-                      {eorY < chartGeometry.padTop ? '▲' : '▼'} 9:27 EOR {eor924Price.toFixed(1)}
+                      {eorY < chartGeometry.padTop ? '▲' : '▼'} R {liveRes.strike} EOR {liveRes.eor.toFixed(1)}
                     </text>
                   )}
                   {!eosVisible && (
@@ -2439,7 +2974,31 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                       fontWeight="600"
                       fontFamily="JetBrains Mono, monospace"
                     >
-                      {eosY < chartGeometry.padTop ? '▲' : '▼'} 9:27 EOS {eos924Price.toFixed(1)}
+                      {eosY < chartGeometry.padTop ? '▲' : '▼'} S {liveSup.strike} EOS {liveSup.eos.toFixed(1)}
+                    </text>
+                  )}
+                  {showWttWtbLines && wttRes && !wttResVisible && (
+                    <text
+                      x={chartGeometry.padLeft + 145}
+                      y={wttResEorY < chartGeometry.padTop ? chartGeometry.padTop + 12 : plotBottom - 6}
+                      fill="#f0abfc"
+                      fontSize="10"
+                      fontWeight="600"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {wttResEorY < chartGeometry.padTop ? '▲' : '▼'} R {wttRes.state} {wttRes.isResidue ? '←' : '→'} {wttRes.strike} EOR {wttRes.eor.toFixed(1)}
+                    </text>
+                  )}
+                  {showWttWtbLines && wttSup && !wttSupVisible && (
+                    <text
+                      x={chartGeometry.padLeft + 145}
+                      y={wttSupEosY < chartGeometry.padTop ? chartGeometry.padTop + 24 : plotBottom - 6}
+                      fill="#5eead4"
+                      fontSize="10"
+                      fontWeight="600"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {wttSupEosY < chartGeometry.padTop ? '▲' : '▼'} S {wttSup.state} {wttSup.isResidue ? '←' : '→'} {wttSup.strike} EOS {wttSup.eos.toFixed(1)}
                     </text>
                   )}
 
@@ -2505,12 +3064,12 @@ export const NiftyLiveChart: React.FC<NiftyLiveChartProps> = ({
                     pointerEvents="none"
                     transform={`translate(${chartGeometry.padLeft + chartGeometry.plotW + 3}, ${tag.y})`}
                   >
-                    <rect x={0} y={-9} width={90} height={18} rx={3} fill={tag.bg} />
+                    <rect x={0} y={-9} width={102} height={18} rx={3} fill={tag.bg} />
                     <text
                       x={4}
                       y={3.5}
                       fill={tag.fg}
-                      fontSize="9"
+                      fontSize="8.8"
                       fontWeight="700"
                       fontFamily="JetBrains Mono, monospace"
                     >
