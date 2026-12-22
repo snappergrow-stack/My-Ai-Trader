@@ -74,9 +74,9 @@ export const NewsResultView: React.FC<NewsResultViewProps> = ({
   onRefresh,
 }) => {
   const effectiveError = error || news?.error || null;
-  const isTradeBlockedSupport =
+  const isMajorNewsSupport =
     news && (news.riskLevel === 'EXTREME' || (news.overallBias === 'BEARISH' && news.riskLevel === 'HIGH'));
-  const isTradeBlockedRes =
+  const isMajorNewsRes =
     news && (news.riskLevel === 'EXTREME' || (news.overallBias === 'BULLISH' && news.riskLevel === 'HIGH'));
 
   return (
@@ -87,7 +87,7 @@ export const NewsResultView: React.FC<NewsResultViewProps> = ({
           <div className="flex items-start gap-3 min-w-0">
             <Newspaper className="w-5 h-5 text-sky-400 shrink-0 mt-0.5" />
             <h2 className="text-base sm:text-lg font-bold text-white leading-snug">
-              News Result — Live Market Impact &amp; Trade Guard
+              News Result — Live Market Impact &amp; Alignment
             </h2>
           </div>
 
@@ -168,26 +168,39 @@ export const NewsResultView: React.FC<NewsResultViewProps> = ({
               </div>
 
               <div className="p-3.5 space-y-1.5">
-                <div className="text-[11px] text-slate-400">Auto-Trade News Guard</div>
+                <div className="text-[11px] text-slate-400">News Alignment (No Block)</div>
                 <div className="flex items-center gap-1.5 text-xs font-mono">
-                  {isTradeBlockedSupport ? (
-                    <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  {isMajorNewsSupport ? (
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   ) : (
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   )}
-                  <span className={isTradeBlockedSupport ? 'text-rose-300' : 'text-emerald-300'}>
-                    Support (CE/PE-Sell): {isTradeBlockedSupport ? 'BLOCKED' : 'OK'}
+                  <span className={isMajorNewsSupport ? 'text-amber-300' : 'text-emerald-300'}>
+                    Support (PE-Sell):{' '}
+                    {news.riskLevel === 'EXTREME'
+                      ? 'OK · Align Only'
+                      : isMajorNewsSupport
+                        ? 'OK · Tight SL'
+                        : 'OK'}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 text-xs font-mono">
-                  {isTradeBlockedRes ? (
-                    <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  {isMajorNewsRes ? (
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   ) : (
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   )}
-                  <span className={isTradeBlockedRes ? 'text-rose-300' : 'text-emerald-300'}>
-                    Resistance (PE/CE-Sell): {isTradeBlockedRes ? 'BLOCKED' : 'OK'}
+                  <span className={isMajorNewsRes ? 'text-amber-300' : 'text-emerald-300'}>
+                    Resistance (CE-Sell):{' '}
+                    {news.riskLevel === 'EXTREME'
+                      ? 'OK · Align Only'
+                      : isMajorNewsRes
+                        ? 'OK · Tight SL'
+                        : 'OK'}
                   </span>
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  News trade nahi rokti — badi news sirf alignment &amp; SL guidance deti hai.
                 </div>
               </div>
             </div>
@@ -306,7 +319,7 @@ export const NewsResultView: React.FC<NewsResultViewProps> = ({
 
                   {item.tradeAdvice && (
                     <div className="text-[11px] text-amber-200/90 bg-amber-950/20 border border-amber-500/25 rounded px-2.5 py-1.5">
-                      <strong className="text-amber-300 mr-1">Trade Guard:</strong>
+                      <strong className="text-amber-300 mr-1">News Alignment:</strong>
                       {item.tradeAdvice}
                     </div>
                   )}

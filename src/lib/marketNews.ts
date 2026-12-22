@@ -56,13 +56,16 @@ export interface NewsTradeGate {
   bias: NewsBias;
   shouldTighten: boolean;
   isPositiveForTrade: boolean;
+  isMajorAlignOnly: boolean;
+  majorAlignBias: 'BULLISH' | 'BEARISH' | null;
   note: string;
 }
 
 /**
- * Evaluates whether live market news allows a trade or warns/tightens open positions.
- * - If news is positive/aligned for the trade direction: allowed = true (no restriction).
- * - If news is strongly opposite (HIGH/EXTREME risk) or EXTREME shock: blocks new entry & flags tighten on open positions.
+ * Evaluates live market news as an ADVISORY & ALIGNMENT signal ONLY.
+ * Per user rule: News can NEVER block or stop a trade.
+ * - Normal/HIGH/UPCOMING/LIVE news: allowed = true (only caution/tight-SL guidance).
+ * - EXTREME major shock news: allowed = true, isMajorAlignOnly = true (aligns bias & tightens SL, never vetoes entry).
  */
 export function evaluateNewsTradeGate(
   news: MarketNewsResult | null | undefined,
@@ -75,25 +78,41 @@ export function evaluateNewsTradeGate(
       bias: 'NEUTRAL',
       shouldTighten: false,
       isPositiveForTrade: false,
+      isMajorAlignOnly: false,
+      majorAlignBias: null,
       note: news?.error ? 'News feed unavailable (neutral fallback).' : 'No active high-impact news alert.',
     };
   }
 
   const { overallBias, riskLevel } = news;
+  const directionalMajorBias: 'BULLISH' | 'BEARISH' | null =
+    riskLevel === 'EXTREME' && (overallBias === 'BULLISH' || overallBias === 'BEARISH')
+      ? overallBias
+      : null;
 
-  // Extreme macro shock affects both directions
+  // Extreme macro shock: align/caution ONLY — NEVER blocks trade execution
   if (riskLevel === 'EXTREME') {
+    const sideHint =
+      directionalMajorBias === 'BULLISH'
+        ? 'Bullish tilt (align with Support)'
+        : directionalMajorBias === 'BEARISH'
+          ? 'Bearish tilt (align with Resistance)'
+          : 'High volatility (align with COA, tight SL)';
     return {
-      allowed: false,
+      allowed: true,
       riskLevel,
       bias: overallBias,
       shouldTighten: true,
-      isPositiveForTrade: false,
-      note: `EXTREME News Risk (${overallBias}): ${news.headline}`,
+      isPositiveForTrade:
+        (zoneSide === 'SUPPORT' && overallBias === 'BULLISH') ||
+        (zoneSide === 'RESISTANCE' && overallBias === 'BEARISH'),
+      isMajorAlignOnly: true,
+      majorAlignBias: directionalMajorBias,
+      note: `MAJOR News (${overallBias}) — No block, ${sideHint}: ${news.headline}`,
     };
   }
 
-  // Special intraday alert: CRITICAL/HIGH event coming within 30m or just released
+  // Special intraday alert: CRITICAL/HIGH event coming within 30m or just released (advisory only, never blocks)
   const activeIntradayEvent = news.items.find(
     (it) =>
       (it.timingStatus === 'UPCOMING_SOON' || it.timingStatus === 'INTRADAY_LIVE') &&
@@ -101,12 +120,14 @@ export function evaluateNewsTradeGate(
   );
   if (activeIntradayEvent?.timingStatus === 'UPCOMING_SOON') {
     return {
-      allowed: false,
+      allowed: true,
       riskLevel: 'HIGH',
       bias: overallBias,
       shouldTighten: true,
       isPositiveForTrade: false,
-      note: `Upcoming High-Impact News (${activeIntradayEvent.scheduledTimeIst || 'Soon'}): ${activeIntradayEvent.title}`,
+      isMajorAlignOnly: false,
+      majorAlignBias: null,
+      note: `Upcoming High-Impact News (${activeIntradayEvent.scheduledTimeIst || 'Soon'}) — Trade allowed (tight SL): ${activeIntradayEvent.title}`,
     };
   }
   if (
@@ -114,12 +135,14 @@ export function evaluateNewsTradeGate(
     activeIntradayEvent.impact === 'HIGH_VOLATILITY'
   ) {
     return {
-      allowed: false,
+      allowed: true,
       riskLevel: 'HIGH',
       bias: 'VOLATILE_RISK',
       shouldTighten: true,
       isPositiveForTrade: false,
-      note: `Live High-Volatility Event (${activeIntradayEvent.scheduledTimeIst || 'Now'}): ${activeIntradayEvent.title}`,
+      isMajorAlignOnly: false,
+      majorAlignBias: null,
+      note: `Live High-Volatility Event (${activeIntradayEvent.scheduledTimeIst || 'Now'}) — Trade allowed (tight SL): ${activeIntradayEvent.title}`,
     };
   }
 
@@ -133,6 +156,8 @@ export function evaluateNewsTradeGate(
         (riskLevel === 'HIGH' && overallBias === 'VOLATILE_RISK') ||
         Boolean(activeIntradayEvent),
       isPositiveForTrade: false,
+      isMajorAlignOnly: false,
+      majorAlignBias: null,
       note: `${overallBias} · ${riskLevel} risk · ${news.estimatedNiftyPoints || 'Watch headlines'}`,
     };
   }
@@ -146,17 +171,21 @@ export function evaluateNewsTradeGate(
         bias: overallBias,
         shouldTighten: false,
         isPositiveForTrade: true,
+        isMajorAlignOnly: false,
+        majorAlignBias: null,
         note: `News POSITIVE (Bullish) for Support trade (${news.estimatedNiftyPoints || 'Supportive'}).`,
       };
     }
     if (overallBias === 'BEARISH' && riskLevel === 'HIGH') {
       return {
-        allowed: false,
+        allowed: true,
         riskLevel,
         bias: overallBias,
         shouldTighten: true,
         isPositiveForTrade: false,
-        note: `HIGH BEARISH news risk against Support trade: ${news.headline}`,
+        isMajorAlignOnly: false,
+        majorAlignBias: null,
+        note: `High Bearish news caution on Support trade (not blocked, tight SL): ${news.headline}`,
       };
     }
     if (overallBias === 'BEARISH' && riskLevel === 'MEDIUM') {
@@ -166,6 +195,8 @@ export function evaluateNewsTradeGate(
         bias: overallBias,
         shouldTighten: true,
         isPositiveForTrade: false,
+        isMajorAlignOnly: false,
+        majorAlignBias: null,
         note: `Medium Bearish news caution — keep SL tight on Support trade.`,
       };
     }
@@ -180,17 +211,21 @@ export function evaluateNewsTradeGate(
         bias: overallBias,
         shouldTighten: false,
         isPositiveForTrade: true,
+        isMajorAlignOnly: false,
+        majorAlignBias: null,
         note: `News POSITIVE (Bearish) for Resistance trade (${news.estimatedNiftyPoints || 'Supportive'}).`,
       };
     }
     if (overallBias === 'BULLISH' && riskLevel === 'HIGH') {
       return {
-        allowed: false,
+        allowed: true,
         riskLevel,
         bias: overallBias,
         shouldTighten: true,
         isPositiveForTrade: false,
-        note: `HIGH BULLISH news risk against Resistance trade: ${news.headline}`,
+        isMajorAlignOnly: false,
+        majorAlignBias: null,
+        note: `High Bullish news caution on Resistance trade (not blocked, tight SL): ${news.headline}`,
       };
     }
     if (overallBias === 'BULLISH' && riskLevel === 'MEDIUM') {
@@ -200,6 +235,8 @@ export function evaluateNewsTradeGate(
         bias: overallBias,
         shouldTighten: true,
         isPositiveForTrade: false,
+        isMajorAlignOnly: false,
+        majorAlignBias: null,
         note: `Medium Bullish news caution — keep SL tight on Resistance trade.`,
       };
     }
@@ -211,13 +248,19 @@ export function evaluateNewsTradeGate(
     bias: overallBias,
     shouldTighten: riskLevel === 'HIGH' && overallBias === 'VOLATILE_RISK',
     isPositiveForTrade: false,
+    isMajorAlignOnly: false,
+    majorAlignBias: null,
     note: `${overallBias} (${riskLevel}) — ${news.estimatedNiftyPoints || 'Normal volatility'}`,
   };
 }
 
 export function formatNewsShortTag(news: MarketNewsResult | null | undefined): string {
   if (!news || news.error) return 'NEWS: —';
-  if (news.riskLevel === 'EXTREME') return 'NEWS: SHOCK';
+  if (news.riskLevel === 'EXTREME') {
+    if (news.overallBias === 'BULLISH') return 'NEWS: ALIGN ↑ (NO BLK)';
+    if (news.overallBias === 'BEARISH') return 'NEWS: ALIGN ↓ (NO BLK)';
+    return 'NEWS: ALIGN (NO BLK)';
+  }
   if (news.overallBias === 'BULLISH') return `NEWS: +BULL (${news.riskLevel})`;
   if (news.overallBias === 'BEARISH') return `NEWS: -BEAR (${news.riskLevel})`;
   if (news.overallBias === 'VOLATILE_RISK') return `NEWS: VOL (${news.riskLevel})`;

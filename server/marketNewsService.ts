@@ -511,7 +511,7 @@ function scoreArticle(article: RawArticle): {
   if (isExtreme) {
     impact = 'HIGH_VOLATILITY';
     estimatedNiftyMove = '±150–300+ pts (High Swing)';
-    tradeAdvice = 'High shock news! Nayi trade se bachein aur chalti trade me SL tight rakhein.';
+    tradeAdvice = 'Major shock news! Trade blocked nahi hai — COA ke saath align karein aur SL tight rakhein.';
   } else if (bullScore >= bearScore + 1 && bullScore > 0) {
     impact = 'POSITIVE';
     const mag = niftyWeight === 'CRITICAL' || bullScore >= 3 ? '+60 to +130 pts' : '+25 to +60 pts';
@@ -528,7 +528,7 @@ function scoreArticle(article: RawArticle): {
     impact = 'HIGH_VOLATILITY';
     estimatedNiftyMove = '±50–110 pts (Event Swing)';
     tradeAdvice =
-      'Major NIFTY trigger — release time par volatility high rahegi; clear result aane ke baad hi aligned side me entry lein.';
+      'Major NIFTY trigger — release time par volatility high rahegi; trade blocked nahi hai, direction align rakhein & SL tight lagayein.';
   }
 
   const shortDesc = article.description
@@ -807,7 +807,7 @@ export async function fetchIndiaBusinessMarketNews(clock: {
   const leadHeadline = top[0]?.raw.title || 'Today India Business News';
   const niftyImpactSummary = `Live ${usedProviders.join(' + ')} se ${top.length} NIFTY-weighted headlines (${criticalCount} Critical, ${posItems} Positive, ${negItems} Negative, ${volItems} Volatile). Overall bias ${overallBias} (${riskLevel} Risk). ${
     riskLevel === 'EXTREME'
-      ? 'Extreme news risk — nayi auto-trade temporarily blocked aur chalti trade me tight protection active.'
+      ? 'Extreme news risk — trade blocked nahi hai; sirf direction alignment guidance aur tight SL protection active.'
       : overallBias === 'BULLISH'
         ? 'News mood NIFTY ke liye positive tilt me hai — Support trade ko support milega.'
         : overallBias === 'BEARISH'

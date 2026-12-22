@@ -2123,9 +2123,10 @@ export function runServerPaperTradingTick(
     coa2Condition: coaEval.coa2SummaryHindi,
     historyContext: coaEval.scenarioVerification?.windowsSummary,
     newsCondition: generalNewsGate.note,
-    newsBlockedSupport: !supportNewsGate.allowed,
-    newsBlockedResistance: !resNewsGate.allowed,
+    newsBlockedSupport: false,
+    newsBlockedResistance: false,
     newsShouldTighten: supportNewsGate.shouldTighten || resNewsGate.shouldTighten,
+    newsMajorAlignBias: generalNewsGate.majorAlignBias,
   };
 
   const setup = buildFinalTradeDeskSetup(payload, analysis, anchorData);

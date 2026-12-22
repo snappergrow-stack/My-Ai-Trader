@@ -1580,6 +1580,7 @@ export interface CoaAutoTradeGate {
   newsBlockedSupport?: boolean;
   newsBlockedResistance?: boolean;
   newsShouldTighten?: boolean;
+  newsMajorAlignBias?: 'BULLISH' | 'BEARISH' | null;
 }
 
 /**
@@ -1872,7 +1873,7 @@ export function evaluatePaperTradingTick(
       }
     }
 
-    // Active scenario / COA 2.0 / News post-entry trade management
+    // Active scenario / COA 2.0 post-entry trade management (news NEVER auto-exits or vetoes a trade)
     let mgmtNote: string | undefined = pos.aiLastManagedNote;
     let shouldDefendExit = false;
     let defendExitReason = '';
@@ -1880,10 +1881,7 @@ export function evaluatePaperTradingTick(
     const biasOpposite =
       (isPosBullish && coaGate.directionalBias === 'BEARISH') ||
       (!isPosBullish && coaGate.directionalBias === 'BULLISH');
-    const newsOppositeBlocked = isPosBullish
-      ? Boolean(coaGate.newsBlockedSupport)
-      : Boolean(coaGate.newsBlockedResistance);
-    const coaOpposite = coaGate.status === 'CONFLICT' || biasOpposite || newsOppositeBlocked;
+    const coaOpposite = coaGate.status === 'CONFLICT' || biasOpposite;
 
     if (coaOpposite) {
       // Tighten SL immediately to breakeven if in profit, or cut tightly if losing past boundary
@@ -1895,7 +1893,7 @@ export function evaluatePaperTradingTick(
         ) {
           trailingSlSpot = tightBe;
         }
-        mgmtNote = `Alert (${nowMeta.timeLabel}): ${newsOppositeBlocked ? 'News turned opposite' : `Scenario/COA flipped (${coaGate.status ?? 'CONFLICT'})`} — SL tightened to entry ${tightBe.toFixed(1)} to lock capital.`;
+        mgmtNote = `Alert (${nowMeta.timeLabel}): Scenario/COA flipped (${coaGate.status ?? 'CONFLICT'}) — SL tightened to entry ${tightBe.toFixed(1)} to lock capital.`;
       } else {
         const supBound = setup.supportPlan.baseStrike - INDEX_CONFIG[pos.symbol].strikeStep;
         const resBound = setup.resistancePlan.baseStrike + INDEX_CONFIG[pos.symbol].strikeStep;
@@ -1905,14 +1903,22 @@ export function evaluatePaperTradingTick(
         const badLossMove = spotProgress <= -Math.max(25, pos.stopLossPoints * 0.55);
         if (brokenBoundary || badLossMove) {
           shouldDefendExit = true;
-          defendExitReason = newsOppositeBlocked
-            ? `News Shield Auto-Exit (${coaGate.newsCondition || 'High opposite news'})`
-            : `Scenario/COA Reversal Exit (Entry S${pos.scenarioNumber} → Live S${setup.scenarioNumber} · ${coaGate.status ?? 'CONFLICT'})`;
+          defendExitReason = `Scenario/COA Reversal Exit (Entry S${pos.scenarioNumber} → Live S${setup.scenarioNumber} · ${coaGate.status ?? 'CONFLICT'})`;
           mgmtNote = defendExitReason;
         } else {
-          mgmtNote = `Watch (${nowMeta.timeLabel}): ${newsOppositeBlocked ? 'Opposite news' : `COA ${coaGate.status ?? 'CONFLICT'}`} — defending within S-1 EOS (${supBound.toFixed(0)}) ↔ R+1 EOR (${resBound.toFixed(0)}).`;
+          mgmtNote = `Watch (${nowMeta.timeLabel}): COA ${coaGate.status ?? 'CONFLICT'} — defending within S-1 EOS (${supBound.toFixed(0)}) ↔ R+1 EOR (${resBound.toFixed(0)}).`;
         }
       }
+    } else if (coaGate.newsShouldTighten && spotProgress > 12) {
+      // News only tightens SL when already in profit — never forces exit
+      const tightBe = round2(pos.spotAtEntry);
+      if (
+        trailingSlSpot === null ||
+        (isPosBullish ? tightBe > trailingSlSpot : tightBe < trailingSlSpot)
+      ) {
+        trailingSlSpot = tightBe;
+      }
+      mgmtNote = `Holding (News Caution · S${setup.scenarioNumber}) — SL trailed to entry ${tightBe.toFixed(1)} (no news block/exit).`;
     } else if (coaGate.status === 'PARTIAL_ALIGN') {
       mgmtNote = `Holding (Soft Align · S${setup.scenarioNumber}) — live bias supportive, trailing SL active.`;
     } else if (coaGate.status === 'FULL_ALIGN') {
@@ -2057,8 +2063,7 @@ export function evaluatePaperTradingTick(
     for (const c of candidates) {
       if (coaGate.directionalBias === 'BULLISH' && c.zoneSide !== 'SUPPORT') continue;
       if (coaGate.directionalBias === 'BEARISH' && c.zoneSide !== 'RESISTANCE') continue;
-      if (c.zoneSide === 'SUPPORT' && coaGate.newsBlockedSupport) continue;
-      if (c.zoneSide === 'RESISTANCE' && coaGate.newsBlockedResistance) continue;
+      // News NEVER blocks trade entry — only provides alignment note & tight SL caution.
 
       const crossedTrigger =
         typeof prevSpotPrice === 'number' &&
@@ -2085,12 +2090,23 @@ export function evaluatePaperTradingTick(
 
       if (duplicateOpenOrPending && !c.isAddOnToExistingRisky) continue;
 
+      const majorNewsTag =
+        coaGate.newsMajorAlignBias === 'BULLISH'
+          ? c.zoneSide === 'SUPPORT'
+            ? ' · Major News Aligned ↑'
+            : ' · Tight SL (vs Major ↑ News)'
+          : coaGate.newsMajorAlignBias === 'BEARISH'
+            ? c.zoneSide === 'RESISTANCE'
+              ? ' · Major News Aligned ↓'
+              : ' · Tight SL (vs Major ↓ News)'
+            : '';
+
       const submitted = submitLimitOrderForCandidate(
         workingBook,
         c,
         setup.scenarioNumber,
         {
-          entryReason: `${coaGate.status ?? 'ALIGNED'} · ${c.tierLabel} @ Spot ${livePayload.spotPrice.toFixed(1)} (${c.zoneSide === 'SUPPORT' ? 'S-1 EOS ↔ S' : 'R ↔ R+1 EOR'})`,
+          entryReason: `${coaGate.status ?? 'ALIGNED'} · ${c.tierLabel} @ Spot ${livePayload.spotPrice.toFixed(1)} (${c.zoneSide === 'SUPPORT' ? 'S-1 EOS ↔ S' : 'R ↔ R+1 EOR'})${majorNewsTag}`,
           coa1Condition: coaGate.coa1Condition,
           coa2Condition: coaGate.coa2Condition,
           coaAlignmentStatus: coaGate.status,

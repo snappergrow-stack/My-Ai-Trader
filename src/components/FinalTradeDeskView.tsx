@@ -397,7 +397,7 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
                 <span
                   className={`px-1.5 py-0.5 rounded border ${
                     coaSummary.newsRiskHigh
-                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                       : 'bg-slate-800/80 border-slate-700 text-slate-300'
                   }`}
                 >
@@ -410,7 +410,7 @@ export const FinalTradeDeskView: React.FC<FinalTradeDeskViewProps> = ({
             <div className="text-[11px] text-slate-400 leading-snug">
               {coaSummary.briefReason}
               {coaSummary.newsRiskHigh
-                ? ' · News risk high hai — tight SL & caution active.'
+                ? ' · Major news alert — trade blocked nahi hai, sirf alignment & tight SL watch active.'
                 : ''}
             </div>
           )}

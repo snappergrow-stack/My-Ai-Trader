@@ -1122,9 +1122,10 @@ export default function App() {
       coa2Condition: coaAlignmentResult.coa2SummaryHindi,
       historyContext: coaAlignmentResult.scenarioVerification?.windowsSummary,
       newsCondition: generalNewsGate.note,
-      newsBlockedSupport: !supportNewsGate.allowed,
-      newsBlockedResistance: !resNewsGate.allowed,
+      newsBlockedSupport: false,
+      newsBlockedResistance: false,
       newsShouldTighten: supportNewsGate.shouldTighten || resNewsGate.shouldTighten,
+      newsMajorAlignBias: generalNewsGate.majorAlignBias,
     };
 
     setPaperBook((prevBook) => {
